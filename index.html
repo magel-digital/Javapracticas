@@ -468,16 +468,26 @@ class Parser {
   }
   parseClass() {
     const nm = this.expectId();
-    while (!this.is('{') && this.peek().t !== 'eof') this.next(); // skip extends/implements
+    if (this.is('extends') || this.is('implements')) this.err(this.peek(), this.peek().v + ' not supported', 'La herencia (extends) y las interfaces (implements) todavía no están soportadas en este entorno. Aquí puedes practicar clases, atributos, constructores y métodos.');
+    while (!this.is('{') && this.peek().t !== 'eof') this.next();
     this.expect('{');
-    const cls = { name: nm.v, line: nm.line, methods: [], fields: [] };
+    const cls = { name: nm.v, line: nm.line, col: nm.col, methods: [], fields: [], ctors: [] };
     while (!this.is('}')) {
       if (this.peek().t === 'eof') this.expect('}');
       const mods = this.skipMods();
       if (this.is('}')) break;
       if (this.accept(';')) continue;
       const st = this.peek();
-      if (st.t === 'id' && st.v === cls.name && this.is('(', 1)) this.err(st, 'constructors not supported', 'Los constructores y objetos propios no están soportados en este entorno de práctica. Usa métodos static.');
+      // Constructor: se llama igual que la clase y no lleva tipo de retorno.
+      if (st.t === 'id' && st.v === cls.name && this.is('(', 1)) {
+        if (mods.has('static')) this.err(st, 'modifier static not allowed here', 'Un constructor no puede ser static: quita esa palabra.');
+        this.next();
+        const params = this.parseParams();
+        const body = this.parseBlock();
+        cls.ctors.push({ name: cls.name, ret: 'void', params, body, isStatic: false, isCtor: true, isPrivate: mods.has('private'), line: st.line, col: st.col, cls: cls.name });
+        continue;
+      }
+      if (st.t === 'id' && this.is('(', 1)) this.err(st, 'invalid method declaration; return type required', "A '" + st.v + "' le falta el tipo de retorno (void, int, String...). Si querías escribir un constructor, tiene que llamarse exactamente igual que la clase: " + cls.name + '(...)');
       if (this.is('class')) this.err(st, 'inner class not supported', 'Las clases internas no están soportadas aquí.');
       const type = this.parseType(true);
       const nmT = this.expectId();
@@ -498,7 +508,7 @@ class Parser {
         if (this.accept('throws')) { do { this.expectId(); } while (this.accept(',')); }
         if (this.is(';')) this.err(this.peek(), 'missing method body', 'Un método necesita su cuerpo entre llaves { }. Quita el ; después de los paréntesis.');
         const body = this.parseBlock();
-        cls.methods.push({ name: nmT.v, ret: type, params, body, isStatic: mods.has('static'), line: nmT.line, col: nmT.col, cls: cls.name });
+        cls.methods.push({ name: nmT.v, ret: type, params, body, isStatic: mods.has('static'), isPrivate: mods.has('private'), isPublic: mods.has('public'), line: nmT.line, col: nmT.col, cls: cls.name });
       } else {
         if (type === 'void') this.err(st, "'(' expected", 'void solo se usa en métodos.');
         do {
@@ -506,13 +516,29 @@ class Parser {
           let ty = type; while (this.accept('[')) { this.expect(']'); ty += '[]'; }
           let init = null;
           if (this.accept('=')) init = this.is('{') ? this.parseArrInit() : this.parseExpr();
-          cls.fields.push({ name: dn.v, type: ty, init, isStatic: mods.has('static'), line: dn.line, col: dn.col });
+          cls.fields.push({ name: dn.v, type: ty, init, isStatic: mods.has('static'), isPrivate: mods.has('private'), line: dn.line, col: dn.col });
         } while (this.accept(','));
         this.expect(';');
       }
     }
     this.expect('}');
     return cls;
+  }
+  // Lee la lista de parámetros de un constructor, paréntesis incluidos.
+  parseParams() {
+    this.expect('(');
+    const params = [];
+    if (!this.is(')')) {
+      do {
+        this.skipMods();
+        const pt = this.parseType(false);
+        const pn = this.expectId();
+        let ptt = pt; while (this.accept('[')) { this.expect(']'); ptt += '[]'; }
+        params.push({ name: pn.v, type: ptt, line: pn.line, col: pn.col });
+      } while (this.accept(','));
+    }
+    this.expect(')');
+    return params;
   }
   parseType(allowVoid) {
     const t = this.peek();
@@ -747,7 +773,12 @@ class Parser {
       if (t.v === 'true' || t.v === 'false') { this.next(); return { k: 'lit', t: 'boolean', v: t.v === 'true', ...L }; }
       if (t.v === 'null') { this.next(); return { k: 'lit', t: 'null', v: null, ...L }; }
       if (t.v === 'new') return this.parseNew();
-      if (t.v === 'this' || t.v === 'super') this.err(t, t.v + ' not supported', 'this/super no se usan en este entorno: trabaja con métodos static.');
+      if (t.v === 'this') {
+        this.next();
+        if (this.is('(')) this.err(t, 'this(...) not supported', 'Llamar a otro constructor con this(...) no está soportado aquí. Repite las asignaciones en cada constructor.');
+        return { k: 'this', ...L };
+      }
+      if (t.v === 'super') this.err(t, 'super not supported', 'super se usa con la herencia, que todavía no está soportada en este entorno.');
       if (PRIM.has(t.v)) this.err(t, "'.class' expected", 'Aquí no puede ir un tipo. ¿Querías declarar una variable? Hazlo en su propia línea: ' + t.v + ' x = ...;');
     }
     if (t.t === 'id') {
@@ -806,12 +837,19 @@ function check(unit) {
   const E = (n, msg, es) => errors.push({ line: n.line, col: n.col || 1, msg, es, sev: 'error' });
   const W = (n, msg, es) => warnings.push({ line: n.line, col: n.col || 1, msg, es, sev: 'warning' });
   const classes = new Map(); unit.classes.forEach(c => classes.set(c.name, c));
-  const globals = new Scope(null);
+  // Cada clase tiene dos «cajones» de atributos: los static (uno para toda la clase)
+  // y los de instancia (cada objeto tiene los suyos).
+  const statics = new Map(), inst = new Map();
   let mainM = null;
   for (const c of unit.classes) {
+    if (statics.has(c.name)) E(c, 'duplicate class: ' + c.name, "Hay dos clases que se llaman '" + c.name + "'. Cada clase necesita un nombre distinto.");
+    if (LIB.has(c.name) || c.name === 'Scanner' || c.name === 'Random') E(c, 'class ' + c.name + ' clashes with a Java class', "'" + c.name + "' ya es una clase de Java. Ponle otro nombre a la tuya.");
+    const ss = new Scope(null), is = new Scope(ss);
+    statics.set(c.name, ss); inst.set(c.name, is);
+    if (!c.ctors) c.ctors = [];
     for (const f of c.fields) {
-      if (!f.isStatic) W(f, 'field is not static', "Añade static: en este entorno los atributos se usan desde main, que es static: static " + f.type + ' ' + f.name);
-      globals.vars.set(f.name, { type: f.type, assigned: true, field: true });
+      if (ss.vars.has(f.name) || is.vars.has(f.name)) E(f, 'variable ' + f.name + ' is already defined in class ' + c.name, "La clase " + c.name + " ya tiene un atributo llamado '" + f.name + "'.");
+      (f.isStatic ? ss : is).vars.set(f.name, { type: f.type, assigned: true, field: true, isPrivate: !!f.isPrivate, isStatic: !!f.isStatic });
     }
     for (const m of c.methods) {
       if (m.name === 'main' && m.params.length === 1 && m.params[0].type === 'String[]') {
@@ -829,10 +867,12 @@ function check(unit) {
 
   const typeOk = (ty, node) => {
     const base = ty.replace(/\[\]/g, '');
-    if (KNOWN_TYPES.has(base)) return true;
+    if (KNOWN_TYPES.has(base) || classes.has(base)) return true;
     const fix = TYPE_TYPOS[base];
-    if (fix) E(node, 'cannot find symbol\n  symbol: class ' + base, "En Java ese tipo se escribe '" + fix + "'" + (base === 'string' ? ' (con S mayúscula).' : '.'));
-    else E(node, 'cannot find symbol\n  symbol: class ' + base, "El tipo '" + base + "' no existe (o no está soportado aquí). Tipos disponibles: int, long, double, boolean, char, String, Scanner, Random y arrays.");
+    const near = [...classes.keys()].find(x => x.toLowerCase() === base.toLowerCase() || lev(x, base) <= 1);
+    if (near) E(node, 'cannot find symbol\n  symbol: class ' + base, "No existe la clase '" + base + "'. ¿Quisiste decir '" + near + "'? Java distingue mayúsculas y minúsculas.");
+    else if (fix) E(node, 'cannot find symbol\n  symbol: class ' + base, "En Java ese tipo se escribe '" + fix + "'" + (base === 'string' ? ' (con S mayúscula).' : '.'));
+    else E(node, 'cannot find symbol\n  symbol: class ' + base, "El tipo '" + base + "' no existe (o no está soportado aquí). Tipos disponibles: int, long, double, boolean, char, String, Scanner, Random, arrays y las clases que escribas tú en este mismo archivo.");
     return false;
   };
 
@@ -1011,6 +1051,12 @@ function check(unit) {
           }
           return v.type;
         }
+        // Un atributo de objeto usado desde un sitio static (como main), donde no hay objeto.
+        const ifl = curClass && inst.get(curClass.name).vars.get(e.name);
+        if (ifl) {
+          E(e, 'non-static variable ' + e.name + ' cannot be referenced from a static context', "'" + e.name + "' es un atributo de cada objeto " + curClass.name + ', y aquí (un método static, como main) no hay ningún objeto. Crea uno y úsalo a través de él: ' + curClass.name + ' x = new ' + curClass.name + '(...); x.' + e.name + (curClass.ctors.length ? '' : '. Si lo querías como variable compartida de la clase, añade static al declararlo.'));
+          return ifl.type;
+        }
         if (LIB.has(e.name)) return 'class:' + e.name;
         if (classes.has(e.name)) return 'uclass:' + e.name;
         if (e.name === 'Scanner' || e.name === 'Random') return 'class:' + e.name;
@@ -1023,16 +1069,35 @@ function check(unit) {
         E(e, 'cannot find symbol\n  symbol: variable ' + e.name, es);
         return 'unknown';
       }
+      case 'this':
+        if (!cur || cur.isStatic) { E(e, 'non-static variable this cannot be referenced from a static context', 'this significa «el objeto con el que se está trabajando» y solo existe dentro de un constructor o de un método que no sea static.'); return 'unknown'; }
+        return curClass.name;
       case 'field': {
         const ot = ex(e.obj, sc);
         if (ot === 'unknown') return 'unknown';
+        // Atributo de un objeto de una clase propia (perro.nombre) o static de una clase (Perro.total).
+        const ocn = classes.has(ot) ? ot : (ot.startsWith('uclass:') ? ot.slice(7) : null);
+        if (ocn) {
+          const onObj = classes.has(ot);
+          const f = (onObj && inst.get(ocn).vars.get(e.name)) || statics.get(ocn).vars.get(e.name);
+          if (!f) {
+            if (!onObj && inst.get(ocn).vars.get(e.name)) { E(e, 'non-static variable ' + e.name + ' cannot be referenced from a static context', "'" + e.name + "' pertenece a cada objeto, no a la clase " + ocn + '. Accede desde un objeto concreto: miObjeto.' + e.name); return inst.get(ocn).vars.get(e.name).type; }
+            const isM = classes.get(ocn).methods.some(m => m.name === e.name);
+            const all = [...inst.get(ocn).vars.keys(), ...statics.get(ocn).vars.keys()];
+            const s = all.find(x => x.toLowerCase() === e.name.toLowerCase() || lev(x, e.name) <= 1);
+            E(e, 'cannot find symbol\n  symbol:   variable ' + e.name + '\n  location: class ' + ocn, 'La clase ' + ocn + " no tiene ningún atributo llamado '" + e.name + "'." + (isM ? ' Si querías llamar al método, le faltan los paréntesis: .' + e.name + '()' : s ? " ¿Quisiste decir '" + s + "'?" : ''));
+            return 'unknown';
+          }
+          if (f.isPrivate && curClass.name !== ocn) E(e, e.name + ' has private access in ' + ocn, "'" + e.name + "' es private: solo se puede tocar desde dentro de la clase " + ocn + '. Desde fuera hay que pasar por un método público de ' + ocn + ' (por ejemplo un getter: get' + e.name[0].toUpperCase() + e.name.slice(1) + '()).');
+          e.fk = f.isStatic ? 'static' : 'inst'; e.fcls = ocn;
+          return f.type;
+        }
         if (ot === 'class:System') { if (e.name === 'out' || e.name === 'err') return 'PrintStream'; if (e.name === 'in') return 'InputStream'; }
         if (ot === 'class:Math') { if (e.name === 'PI' || e.name === 'E') return 'double'; }
         if (ot === 'class:Integer' && (e.name === 'MAX_VALUE' || e.name === 'MIN_VALUE')) return 'int';
         if (ot === 'class:Long' && (e.name === 'MAX_VALUE' || e.name === 'MIN_VALUE')) return 'long';
         if (ot === 'class:Double' && (e.name === 'MAX_VALUE' || e.name === 'MIN_VALUE')) return 'double';
         if (ot.endsWith('[]') && e.name === 'length') return 'int';
-        if (ot.startsWith('uclass:')) { const v = globals.vars.get(e.name); if (v) return v.type; }
         if (ot === 'String' && e.name === 'length') { E(e, 'cannot find symbol\n  symbol: variable length\n  location: class String', 'En un String, length es un método: escribe texto.length() con paréntesis. (En los arrays es sin paréntesis: array.length).'); return 'int'; }
         if (ot === 'class:system' || (e.obj.k === 'name' && e.obj.name === 'system')) return 'unknown';
         E(e, 'cannot find symbol\n  symbol: variable ' + e.name, "No existe '" + e.name + "' aquí." + (e.name === 'Out' || e.name === 'OUT' ? ' Se escribe System.out en minúscula.' : ''));
@@ -1047,12 +1112,17 @@ function check(unit) {
       }
       case 'call': {
         const at = e.args.map(a => ex(a, sc));
-        if (!e.target || (e.target.k === 'name' && classes.has(e.target.name) && !sc.lookup(e.target.name))) {
-          const cn = e.target ? e.target.name : curClass.name;
-          if (e.target) e.target.ty = 'uclass:' + cn;
+        // Tres formas de llamar a un método propio: metodo() dentro de su clase,
+        // Clase.metodo() si es static, y objeto.metodo() sobre un objeto.
+        let cn = null, mode = null, tt0 = null;
+        if (!e.target) { cn = curClass.name; mode = 'self'; }
+        else if (e.target.k === 'name' && classes.has(e.target.name) && !sc.lookup(e.target.name)) { cn = e.target.name; mode = 'static'; e.target.ty = 'uclass:' + cn; }
+        else { tt0 = ex(e.target, sc); if (classes.has(tt0)) { cn = tt0; mode = 'obj'; } }
+        if (cn) {
           const r = findMethod(cn, e.name, at.length);
           if (!r || !r.all.length) {
-            let es = "No existe ningún método llamado '" + e.name + "'. ¿Está bien escrito? Java distingue mayúsculas y minúsculas.";
+            let es = (mode === 'self' ? "No existe ningún método llamado '" + e.name + "'." : 'La clase ' + cn + " no tiene ningún método llamado '" + e.name + "'.") + ' ¿Está bien escrito? Java distingue mayúsculas y minúsculas.';
+            if (mode !== 'self' && (inst.get(cn).vars.has(e.name) || statics.get(cn).vars.has(e.name))) es = "'" + e.name + "' es un atributo de " + cn + ', no un método: se usa sin paréntesis.';
             if (['println', 'print', 'printf'].includes(e.name)) es = e.name + ' va con System.out delante: System.out.' + e.name + '(...)';
             const all = classes.get(cn) ? classes.get(cn).methods.map(m => m.name) : [];
             const s = all.find(x => x.toLowerCase() === e.name.toLowerCase() || lev(x, e.name) <= 2);
@@ -1062,19 +1132,37 @@ function check(unit) {
           }
           if (!r.m) { E(e, 'method ' + e.name + ' in class ' + cn + ' cannot be applied to given types', "El método '" + e.name + "' espera " + r.all[0].params.length + ' argumento(s) (' + r.all[0].params.map(p => p.type + ' ' + p.name).join(', ') + ') y le pasas ' + at.length + '.'); return r.all[0].ret; }
           const m = r.m; e.m = m;
-          if (!m.isStatic) E(e, 'non-static method ' + m.name + '(' + m.params.map(p => p.type).join(',') + ') cannot be referenced from a static context', "Añade static a la declaración del método: public static " + m.ret + ' ' + m.name + '(...)');
+          e.mode = m.isStatic ? 'static' : (mode === 'obj' ? 'obj' : 'self');
+          const usaObjetos = classes.get(cn).ctors.length || classes.get(cn).fields.some(f => !f.isStatic);
+          if (!m.isStatic && mode === 'self' && (!cur || cur.isStatic)) E(e, 'non-static method ' + m.name + '(' + m.params.map(p => p.type).join(',') + ') cannot be referenced from a static context', usaObjetos ? "'" + m.name + "' es un método de los objetos " + cn + ' (no es static), y aquí no hay ningún objeto. Llámalo sobre uno: miObjeto.' + m.name + '(...)' : "Añade static a la declaración del método: public static " + m.ret + ' ' + m.name + '(...)');
+          if (!m.isStatic && mode === 'static') E(e, 'non-static method ' + m.name + '(' + m.params.map(p => p.type).join(',') + ') cannot be referenced from a static context', "'" + m.name + "' no es static: se llama sobre un objeto, no sobre la clase. Crea un objeto y escribe miObjeto." + m.name + '(...) en vez de ' + cn + '.' + m.name + '(...)');
+          if (m.isPrivate && curClass.name !== cn) E(e, m.name + '(' + m.params.map(p => p.type).join(',') + ') has private access in ' + cn, "El método '" + m.name + "' es private: solo se puede llamar desde dentro de la clase " + cn + '. Si lo necesitas fuera, decláralo public.');
           m.params.forEach((p, i) => { if (!assignable(p.type, at[i], e.args[i])) { E(e.args[i], 'incompatible types: ' + at[i] + ' cannot be converted to ' + p.type, "El parámetro '" + p.name + "' de " + m.name + ' es ' + p.type + ' y le pasas un ' + at[i] + '.'); } });
           return m.ret;
         }
-        const tt = ex(e.target, sc);
-        return libCall(e, tt, at, sc);
+        return libCall(e, tt0, at, sc);
       }
       case 'new': {
         const at = e.args.map(a => ex(a, sc));
         if (e.cls === 'Scanner') { if (at.length !== 1) E(e, 'no suitable constructor found for Scanner', 'Se crea así: Scanner sc = new Scanner(System.in);'); return 'Scanner'; }
         if (e.cls === 'Random') return 'Random';
         if (e.cls === 'String') return 'String';
-        E(e, 'cannot find symbol\n  symbol: class ' + e.cls, "La clase '" + e.cls + "' no está disponible en este entorno (solo Scanner, Random y String).");
+        // new de una clase propia: se busca el constructor que encaja con los argumentos.
+        if (classes.has(e.cls)) {
+          const c = classes.get(e.cls); e.c = c;
+          const firma = k => '(' + k.params.map(p => p.type + ' ' + p.name).join(', ') + ')';
+          if (!c.ctors.length) {
+            if (at.length) E(e, 'constructor ' + c.name + ' in class ' + c.name + ' cannot be applied to given types', 'La clase ' + c.name + ' no tiene ningún constructor con parámetros, así que solo se puede crear con new ' + c.name + '(). Para pasarle datos al crearlo, escribe un constructor dentro de la clase: public ' + c.name + '(...) { ... }');
+            return c.name;
+          }
+          const k = c.ctors.find(x => x.params.length === at.length);
+          if (!k) { E(e, 'constructor ' + c.name + ' in class ' + c.name + ' cannot be applied to given types', 'El constructor de ' + c.name + ' espera ' + c.ctors[0].params.length + ' dato(s) ' + firma(c.ctors[0]) + ' y le pasas ' + at.length + '.' + (at.length === 0 ? ' Al escribir un constructor con parámetros, new ' + c.name + '() vacío deja de valer.' : '')); return c.name; }
+          e.ctor = k;
+          if (k.isPrivate && curClass.name !== c.name) E(e, c.name + firma(k) + ' has private access in ' + c.name, 'Ese constructor es private: no se puede usar desde fuera de la clase.');
+          k.params.forEach((p, i) => { if (!assignable(p.type, at[i], e.args[i])) E(e.args[i], 'incompatible types: ' + at[i] + ' cannot be converted to ' + p.type, "El parámetro '" + p.name + "' del constructor de " + c.name + ' es ' + p.type + ' y le pasas un ' + at[i] + '. El orden de los datos tiene que ser el mismo que en el constructor: ' + firma(k)); });
+          return c.name;
+        }
+        E(e, 'cannot find symbol\n  symbol: class ' + e.cls, "La clase '" + e.cls + "' no existe. Aquí puedes usar Scanner, Random, String y las clases que escribas tú en este mismo archivo (¿está bien escrito el nombre?).");
         return 'unknown';
       }
       case 'newarr': {
@@ -1158,6 +1246,11 @@ function check(unit) {
         if (e.value.k === 'arrinit') { if (tt !== 'unknown') checkArrInit(e.value, tt, sc); vt = tt; }
         else vt = ex(e.value, sc);
         if (!assignable(tt, vt, e.value)) incompat(e.value, tt, vt);
+        // Despiste clásico en un constructor: nombre = nombre; (el parámetro tapa al atributo).
+        if (e.target.k === 'name' && e.value.k === 'name' && e.target.name === e.value.name) {
+          const tapa = curClass && inst.get(curClass.name).vars.has(e.target.name) && cur && !cur.isStatic;
+          W(e, 'self-assignment of ' + e.target.name, tapa ? "'" + e.target.name + ' = ' + e.target.name + "' no guarda nada en el objeto: aquí '" + e.target.name + "' es el parámetro, que tapa al atributo del mismo nombre. Escribe this." + e.target.name + ' = ' + e.target.name + ';' : "Estás asignando '" + e.target.name + "' a sí misma: esta línea no hace nada.");
+        }
         if (e.target.k === 'name') { const v = sc.lookup(e.target.name); if (v) v.assigned = true; }
         return tt;
       }
@@ -1295,19 +1388,25 @@ function check(unit) {
 
   for (const c of unit.classes) {
     curClass = c;
-    const fsc = new Scope(globals);
     for (const f of c.fields) {
       typeOk(f.type, f);
+      cur = { name: c.name, ret: 'void', isStatic: !!f.isStatic };
+      const fsc = new Scope(f.isStatic ? statics.get(c.name) : inst.get(c.name), true);
       if (f.init) { if (f.init.k === 'arrinit') checkArrInit(f.init, f.type, fsc); else { const t = ex(f.init, fsc); if (!assignable(f.type, t, f.init)) incompat(f.init, f.type, t); } }
     }
     const seen = new Set();
-    for (const m of c.methods) {
-      const sig = m.name + '/' + m.params.length;
-      if (seen.has(sig)) E(m, 'method ' + m.name + ' is already defined', "Hay dos métodos '" + m.name + "' con el mismo número de parámetros.");
+    for (const m of c.ctors.concat(c.methods)) {
+      const sig = (m.isCtor ? '<init>' : m.name) + '/' + m.params.length;
+      if (seen.has(sig)) E(m, (m.isCtor ? 'constructor ' : 'method ') + m.name + ' is already defined', m.isCtor ? 'Hay dos constructores con el mismo número de parámetros.' : "Hay dos métodos '" + m.name + "' con el mismo número de parámetros.");
       seen.add(sig);
       cur = m; loopDepth = 0; switchDepth = 0;
       if (m.ret !== 'void') typeOk(m.ret, m);
-      const sc = new Scope(globals, true);
+      // toString es especial: Java lo llama solo al imprimir o unir un objeto con texto.
+      if (!m.isCtor && m.name === 'toString' && !m.params.length) {
+        if (m.ret !== 'String' || !m.isPublic || m.isStatic) E(m, 'toString() in ' + c.name + ' cannot override toString() in java.lang.Object', 'toString tiene que declararse exactamente así: public String toString() { return ...; }');
+        else c.toStr = m;
+      }
+      const sc = new Scope(m.isStatic ? statics.get(c.name) : inst.get(c.name), true);
       for (const p of m.params) { typeOk(p.type, p); declare(sc, p.name, p.type, p); sc.vars.get(p.name).assigned = true; }
       st(m.body, sc);
       if (m.ret !== 'void' && canComplete(m.body)) errors.push({ line: m.body.endLine, col: 1, sev: 'error', msg: 'missing return statement', es: "El método '" + m.name + "' debe devolver un " + m.ret + ' en todos los casos. Añade un return al final (fuera de los if/bucles).' });
@@ -1351,7 +1450,7 @@ class Runtime {
     this.buf = opts.stdin != null ? String(opts.stdin) : '';
     if (!this.interactive && this.buf && !this.buf.endsWith('\n')) this.buf += '\n';
     this.trace = !!opts.trace; this.maxSteps = opts.maxSteps || 5e6; this.steps = 0; this.depth = 0; this.line = 0;
-    this.globals = new Scope(null); this.callStack = [];
+    this.statics = new Map(); this.callStack = []; // statics: los atributos static de cada clase
     this.hash = 0x1b6d3586;
   }
   ex(cls, msg, line, es) { return new JavaException(cls, msg, line || this.line, es); }
@@ -1368,6 +1467,7 @@ class Runtime {
     if (typeof v === 'string') return v;
     if (typeof v === 'boolean') return v ? 'true' : 'false';
     if (typeof v === 'number') return String(v);
+    if (v.fields) return this.objStr(v);
     if (v.arr) { if (!v.id) v.id = (this.hash += 0x9e37).toString(16); return (ARR_PREFIX[v.et] || '[L' + v.et + ';') + '@' + v.id; }
     if (v.scanner) return 'java.util.Scanner';
     if (v.random) return 'java.util.Random@4e25154f';
@@ -1384,26 +1484,75 @@ class Runtime {
     for (let s = sc; s; s = s.parent) { scopes.push(s); if (s.isFrame) break; }
     const vars = [];
     for (let i = scopes.length - 1; i >= 0; i--) for (const [k, r] of scopes[i].vars) vars.push({ name: k, type: r.type, val: r.v === undefined ? '—' : this.show(r.v, r.type) });
-    const gl = [];
-    for (const [k, r] of this.globals.vars) gl.push({ name: k, type: r.type, val: this.show(r.v, r.type), global: true });
-    return { vars: gl.concat(vars), stack: this.callStack.slice() };
+    const gl = [], varias = this.unit.classes.length > 1;
+    for (const [cn, m] of this.statics) for (const [k, r] of m) gl.push({ name: (varias ? cn + '.' : '') + k, type: r.type, val: this.show(r.v, r.type), global: true });
+    // Dentro de un constructor o de un método de objeto se enseñan también los atributos de «this».
+    const fr = scopes[scopes.length - 1], th = [];
+    if (fr && fr.self) for (const [k, r] of fr.self.fields) th.push({ name: 'this.' + k, type: r.type, val: this.show(r.v, r.type, 1) });
+    return { vars: gl.concat(th, vars), stack: this.callStack.slice() };
   }
-  show(v, t) {
-    if (t === 'String' && v !== null) return '"' + v + '"';
+  show(v, t, d) {
+    d = d || 0;
+    if (v === null || v === undefined) return 'null';
+    if (t === 'String') return '"' + v + '"';
     if (t === 'char') return "'" + String.fromCharCode(v) + "'";
-    if (v && v.arr) return '[' + v.arr.map(x => this.show(x, v.et)).join(', ') + ']';
-    if (v && v.scanner) return 'Scanner';
+    if (v.fields) return d >= 2 ? v.cls : v.cls + ' {' + [...v.fields].map(([k, r]) => k + ': ' + this.show(r.v, r.type, d + 1)).join(', ') + '}';
+    if (v.arr) return '[' + v.arr.map(x => this.show(x, v.et, d)).join(', ') + ']';
+    if (v.scanner) return 'Scanner';
     return this.str(v, t);
   }
-  lookup(n, sc) { for (let s = sc; s; s = s.parent) { const r = s.vars.get(n); if (r) return r; } return this.globals.vars.get(n) || null; }
+  // Texto de un objeto: su toString() si lo tiene; si no, lo que da Java (Clase@número).
+  objStr(o) {
+    if (o.c.toStr) {
+      const g = this.invoke(o.c.toStr, [], o);
+      for (;;) {
+        const x = g.next();
+        if (x.done) return x.value === null || x.value === undefined ? 'null' : x.value;
+        if (x.value && x.value.type === 'input') throw this.ex('IllegalStateException', 'toString() cannot read input', this.line, 'Dentro de toString() no se pueden leer datos con Scanner: solo debe construir y devolver un texto.');
+      }
+    }
+    if (!o.id) o.id = (this.hash += 0x9e37).toString(16);
+    return o.cls + '@' + o.id;
+  }
+  root(sc) { let s = sc; while (s.parent) s = s.parent; return s; }
+  // Busca una variable: primero las locales, luego los atributos del objeto actual y al final los static de su clase.
+  lookup(n, sc) {
+    let last = sc;
+    for (let s = sc; s; s = s.parent) { const r = s.vars.get(n); if (r) return r; last = s; }
+    if (last.self) { const r = last.self.fields.get(n); if (r) return r; }
+    const st = this.statics.get(last.cls);
+    return (st && st.get(n)) || null;
+  }
 
   *run() {
+    for (const c of this.unit.classes) this.statics.set(c.name, new Map());
     for (const c of this.unit.classes) for (const f of c.fields) {
+      if (!f.isStatic) continue;
+      const fs = new Scope(null, true); fs.cls = c.name;
       let v = this.defVal(f.type);
-      if (f.init) v = f.init.k === 'arrinit' ? this.arrInitV(yield* this.arrInit(f.init, f.type, this.globals), f.type) : this.conv(yield* this.ev(f.init, this.globals), f.type);
-      this.globals.vars.set(f.name, { v, type: f.type });
+      if (f.init) v = f.init.k === 'arrinit' ? yield* this.arrInit(f.init, f.type, fs) : yield* this.ev(f.init, fs);
+      this.statics.get(c.name).set(f.name, { v, type: f.type });
     }
     yield* this.invoke(this.unit.main, [{ arr: [], et: 'String' }]);
+  }
+  // new Clase(...): crea el objeto con sus atributos a cero, aplica los valores iniciales y ejecuta el constructor.
+  *instantiate(e, sc) {
+    const c = e.c, args = [];
+    for (const a of e.args) args.push(yield* this.ev(a, sc));
+    // Freno por si una clase se crea a sí misma sin fin (un atributo con new de su propia clase).
+    if (++this.depth > 2000) throw this.ex('StackOverflowError', '', e.line, 'Al crear un ' + c.name + ' se crea otro ' + c.name + ', que crea otro, y así sin parar. Revisa los new de sus atributos y de su constructor.');
+    try { return yield* this.instantiate2(c, e, args); } finally { this.depth--; }
+  }
+  *instantiate2(c, e, args) {
+    const obj = { cls: c.name, c, fields: new Map() };
+    for (const f of c.fields) if (!f.isStatic) obj.fields.set(f.name, { v: this.defVal(f.type), type: f.type });
+    const fs = new Scope(null, true); fs.self = obj; fs.cls = c.name;
+    for (const f of c.fields) if (!f.isStatic && f.init) obj.fields.get(f.name).v = f.init.k === 'arrinit' ? yield* this.arrInit(f.init, f.type, fs) : yield* this.ev(f.init, fs);
+    if (e.ctor) yield* this.invoke(e.ctor, args, obj);
+    return obj;
+  }
+  npe(e, que) {
+    return this.ex('NullPointerException', 'Cannot ' + que + ' because the object is null', e.line, 'Estás usando una variable que vale null: todavía no guarda ningún objeto. ¿Lo has creado con new? En un array de objetos, cada casilla vale null hasta que le guardas un objeto.');
   }
   defVal(t) { return t === 'boolean' ? false : (isNum(t) ? 0 : null); }
   arrInitV(v) { return v; }
@@ -1430,13 +1579,19 @@ class Runtime {
     }
     return v;
   }
-  *invoke(m, args) {
+  *invoke(m, args, self) {
     if (++this.depth > 2000) throw this.ex('StackOverflowError', '', m.line, 'Recursión infinita: el método se llama a sí mismo sin parar. Revisa que tenga un caso base que termine.');
     const fr = new Scope(null, true);
+    fr.self = self || null; fr.cls = m.cls; // self es «this»: el objeto sobre el que se llama
     m.params.forEach((p, i) => fr.vars.set(p.name, { v: args[i], type: p.type }));
-    this.callStack.push(m.name);
+    this.callStack.push(m.isCtor ? 'new ' + m.name : m.name);
     try { yield* this.exec(m.body, fr); }
-    catch (x) { if (x instanceof Ret) { this.depth--; this.callStack.pop(); return x.v; } throw x; }
+    catch (x) {
+      if (x instanceof Ret) { this.depth--; this.callStack.pop(); return x.v; }
+      // Si se agota la pila del propio navegador, se explica como lo que es en Java: recursión sin fin.
+      if (x instanceof RangeError) throw this.ex('StackOverflowError', '', m.line, m.isCtor ? 'El constructor de ' + m.name + ' crea otro ' + m.name + ', que crea otro, y así sin parar. Revisa los new que hay dentro del constructor.' : "Recursión infinita: '" + m.name + "' se llama a sí mismo sin parar" + (m.name === 'toString' ? ' (dentro de toString no uses this ni el propio objeto como texto: usa sus atributos).' : '. Revisa que tenga un caso base que termine.'));
+      throw x;
+    }
     this.depth--; this.callStack.pop();
     return undefined;
   }
@@ -1527,7 +1682,9 @@ class Runtime {
       return { get: () => a.arr[i], set: v => { a.arr[i] = v; } };
     }
     if (e.k === 'field') {
-      const r = this.globals.vars.get(e.name);
+      let r;
+      if (e.fk === 'static') r = this.statics.get(e.fcls).get(e.name);
+      else { const o = yield* this.ev(e.obj, sc); if (o === null || o === undefined) throw this.npe(e, 'assign field "' + e.name + '"'); r = o.fields.get(e.name); }
       return { get: () => r.v, set: v => { r.v = v; } };
     }
   }
@@ -1568,14 +1725,16 @@ class Runtime {
         if (r) { if (r.v === undefined) throw this.ex('CompileError', 'variable ' + e.name + ' might not have been initialized', e.line, "La variable '" + e.name + "' aún no tiene valor en este punto (quizá solo se le da valor dentro de un if). Dale un valor inicial al declararla."); return r.v; }
         return { cls: e.name };
       }
+      case 'this': return this.root(sc).self;
       case 'field': {
         const ot = e.obj.ty;
+        if (e.fk === 'static') return this.statics.get(e.fcls).get(e.name).v;
+        if (e.fk === 'inst') { const o = yield* this.ev(e.obj, sc); if (o === null || o === undefined) throw this.npe(e, 'read field "' + e.name + '"'); return o.fields.get(e.name).v; }
         if (ot === 'class:System') return { stream: e.name };
         if (ot === 'class:Math') return e.name === 'PI' ? Math.PI : Math.E;
         if (ot === 'class:Integer') return e.name === 'MAX_VALUE' ? 2147483647 : -2147483648;
         if (ot === 'class:Long') return e.name === 'MAX_VALUE' ? 9223372036854775807 : -9223372036854775808;
         if (ot === 'class:Double') return e.name === 'MAX_VALUE' ? Number.MAX_VALUE : Number.MIN_VALUE;
-        if (ot.startsWith('uclass:')) return this.globals.vars.get(e.name).v;
         const a = yield* this.ev(e.obj, sc);
         if (a === null) throw this.ex('NullPointerException', 'Cannot read the array length because it is null', e.line, 'El array es null: no se ha creado.');
         return a.arr.length;
@@ -1590,6 +1749,7 @@ class Runtime {
         if (e.cls === 'Scanner') return { scanner: true };
         if (e.cls === 'Random') return { random: true };
         if (e.cls === 'String') return e.args.length ? yield* this.ev(e.args[0], sc) : '';
+        if (e.c) return yield* this.instantiate(e, sc);
         return null;
       case 'newarr': {
         if (e.init) return yield* this.arrInit(e.init, e.ty, sc);
@@ -1731,9 +1891,13 @@ class Runtime {
   *call(e, sc) {
     const tt = e.target ? e.target.ty : null;
     const args = [];
-    if (!e.target || tt.startsWith('uclass:')) {
+    if (e.m) {
+      // Método propio: si se llama sobre un objeto (o desde dentro de uno), ese objeto pasa a ser «this».
+      let self = null;
+      if (e.mode === 'obj') { self = yield* this.ev(e.target, sc); if (self === null || self === undefined) throw this.npe(e, 'invoke "' + e.m.cls + '.' + e.name + '()"'); }
+      else if (e.mode === 'self') self = this.root(sc).self;
       for (const a of e.args) args.push(yield* this.ev(a, sc));
-      return yield* this.invoke(e.m, args);
+      return yield* this.invoke(e.m, args, self);
     }
     const n = e.name, ty = e.args.map(a => a.ty);
     if (tt === 'PrintStream') {
@@ -2635,6 +2799,1621 @@ G.CHEAT = [
   { t: 'Errores frecuentes', k: 'error errores fallo comunes', d: '• Falta <code>;</code> al final de una instrucción.<br>• <code>=</code> en lugar de <code>==</code> en un if.<br>• <code>String</code> con minúscula.<br>• Comparar textos con <code>==</code> (usa equals).<br>• <code>i &lt;= array.length</code> (debe ser &lt;).<br>• División entera: 5/2 es 2.<br>• Bucle infinito: no cambias la variable de la condición.<br>• Llaves sin cerrar.', c: '' }
 ];
 })(typeof window !== 'undefined' ? window : globalThis);
+
+/* ===================== NIVEL 4 · AVENTURAS, SIMULACIONES Y PRIMEROS MÉTODOS =====================
+   Qué es: 15 ejercicios más largos y con forma de juego o simulación.
+   Para quién: quien ya resuelve los niveles 1 a 3 y quiere soltarse con los métodos poco a poco.
+   Cómo están ordenados: los tres primeros traen un método ya escrito de ejemplo; después cada vez
+   hay que escribir más por cuenta propia, y el último es un reto de recursividad. */
+(function (G) {
+// Sangra un texto de varias líneas (las líneas vacías se quedan vacías).
+const ind = (s, n) => s.split('\n').map(l => (l ? ' '.repeat(n) + l : l)).join('\n');
+// Monta el programa completo: los métodos van antes de main, y el cuerpo de main dentro.
+const P = (main, methods) => 'import java.util.Scanner;\n\npublic class Main {\n' + (methods ? ind(methods, 4) + '\n\n' : '') + '    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n' + ind(main, 8) + '\n    }\n}\n';
+const HUECO = '// Escribe aquí tu solución\n';
+
+const M_REPETIR = `// Un método es un trozo de código con nombre que puedes usar las veces que quieras.
+// Este ya está hecho: escribe 'trozo' tantas veces como diga 'veces', sin saltar de línea.
+public static void repetir(String trozo, int veces) {
+    for (int i = 0; i < veces; i++) {
+        System.out.print(trozo);
+    }
+}`;
+
+const M_MAYUS = `// Ejemplo ya hecho: devuelve true si el texto tiene alguna letra mayúscula.
+public static boolean tieneMayuscula(String s) {
+    for (int i = 0; i < s.length(); i++) {
+        if (Character.isUpperCase(s.charAt(i))) {
+            return true;
+        }
+    }
+    return false;
+}`;
+
+const MORSE = 'String[] morse = {".-", "-...", "-.-.", "-..", ".", "..-.", "--.", "....", "..", ".---", "-.-", ".-..", "--", "-.", "---", ".--.", "--.-", ".-.", "...", "-", "..-", "...-", ".--", "-..-", "-.--", "--.."};';
+
+const NIVEL4 = [
+/* ---------- 1. Árbol de Navidad: usar un método que ya está hecho ---------- */
+{
+  id: 'arbol', title: 'Árbol de Navidad', concepts: ['métodos', 'for anidado', 'patrones'],
+  statement: 'Lee <code>n</code> (los pisos del árbol) y dibújalo:<br>• arriba, una estrella <code>+</code><br>• después n pisos centrados: el piso i tiene <code>2·i − 1</code> adornos<br>• en cada piso, las posiciones 3, 6, 9… (contando desde 1) son una bola <code>o</code>; el resto, <code>*</code><br>• debajo, el tronco <code>|</code><br>• y al final <code>¡Feliz Navidad!</code><br><br>La estrella y el tronco van centrados (n − 1 espacios delante). En la plantilla tienes un <b>método ya hecho</b>, <code>repetir</code>: úsalo para los espacios.<br><br>El corrector no mira los espacios de delante, pero tú sí: ejecútalo con ▶ y comprueba que queda centrado.',
+  example: { in: '4', out: '   +\n   *\n  **o\n **o**\n**o**o*\n   |\n¡Feliz Navidad!' },
+  template: P('int n = sc.nextInt();\n// Prueba esto: repetir(" ", 3); escribe 3 espacios\n' + HUECO, M_REPETIR),
+  tests: [
+    { in: '4', out: '+\n*\n**o\n**o**\n**o**o*\n|\n¡Feliz Navidad!' },
+    { in: '1', out: '+\n*\n|\n¡Feliz Navidad!' },
+    { in: '5', out: '+\n*\n**o\n**o**\n**o**o*\n**o**o**o\n|\n¡Feliz Navidad!' }
+  ],
+  hints: [
+    'Es la pirámide del nivel 2 con tres añadidos: estrella, bolas y tronco. Para llamar a un método se escribe su nombre y, entre paréntesis, los datos que necesita: repetir(" ", n - 1);',
+    'repetir(" ", n - 1); mostrar "+"\npara i de 1 a n\n    repetir(" ", n - i)\n    para j de 1 a 2*i - 1\n        si j es múltiplo de 3 → imprimir "o"\n        si no → imprimir "*"\n    saltar de línea\nrepetir(" ", n - 1); mostrar "|"\nmostrar "¡Feliz Navidad!"',
+    'for (int j = 1; j <= 2 * i - 1; j++) {\n    if (j % 3 == 0) {\n        System.out.print("o");\n    } else {\n        System.out.print("*");\n    }\n}\nSystem.out.println();'
+  ],
+  solution: P(`int n = sc.nextInt();
+repetir(" ", n - 1);
+System.out.println("+");
+for (int i = 1; i <= n; i++) {
+    repetir(" ", n - i);
+    for (int j = 1; j <= 2 * i - 1; j++) {
+        if (j % 3 == 0) {
+            System.out.print("o");
+        } else {
+            System.out.print("*");
+        }
+    }
+    System.out.println();
+}
+repetir(" ", n - 1);
+System.out.println("|");
+System.out.println("¡Feliz Navidad!");`, M_REPETIR)
+},
+/* ---------- 2. Noche de cine: completar un método que devuelve un valor ---------- */
+{
+  id: 'cine', title: 'Noche de cine', concepts: ['métodos', 'return', 'if'],
+  statement: 'Vas al cine con un grupo. Lee cuántos sois (<code>n</code>), si es el día del espectador (<code>si</code> o <code>no</code>) y las n edades.<br><br>Precio de cada entrada:<br>• menos de 4 años → <code>0</code> (gratis siempre)<br>• día del espectador → <code>4</code> para todos los demás<br>• de 4 a 12 años → <code>6</code><br>• 65 o más → <code>5</code><br>• el resto → <code>9</code><br><br>Muestra una línea por persona, <code>Entrada 1: 9€</code>, y al final <code>Total: X€</code>. Si el total llega a 30 € o más, añade <code>¡Palomitas gratis!</code><br><br>En la plantilla está el esqueleto del método <code>precioEntrada</code>: complétalo y llámalo desde <code>main</code> una vez por persona.',
+  example: { in: '4\nno\n30 8 70 2', out: 'Entrada 1: 9€\nEntrada 2: 6€\nEntrada 3: 5€\nEntrada 4: 0€\nTotal: 20€' },
+  template: P('// Lee los datos y llama a precioEntrada(edad, diaEspectador) para cada persona\n', `// Devuelve lo que cuesta UNA entrada. Recibe la edad y si es el día del espectador.
+public static int precioEntrada(int edad, boolean diaEspectador) {
+    // Escribe aquí las reglas. "return" devuelve el resultado y termina el método.
+    return 9;
+}`),
+  tests: [
+    { in: '4\nno\n30 8 70 2', out: 'Entrada 1: 9€\nEntrada 2: 6€\nEntrada 3: 5€\nEntrada 4: 0€\nTotal: 20€' },
+    { in: '4\nno\n30 35 40 12', out: 'Entrada 1: 9€\nEntrada 2: 9€\nEntrada 3: 9€\nEntrada 4: 6€\nTotal: 33€\n¡Palomitas gratis!' },
+    { in: '3\nsi\n30 8 3', out: 'Entrada 1: 4€\nEntrada 2: 4€\nEntrada 3: 0€\nTotal: 8€' },
+    { in: '5\nno\n3 4 12 13 65', out: 'Entrada 1: 0€\nEntrada 2: 6€\nEntrada 3: 6€\nEntrada 4: 9€\nEntrada 5: 5€\nTotal: 26€' }
+  ],
+  hints: [
+    'Un método con return funciona como una pregunta: le pasas datos y te contesta con un valor. Dentro, en cuanto se ejecuta un return el método termina, así que el orden de los if importa: primero el caso gratis, luego el día del espectador.',
+    'método precioEntrada(edad, diaEspectador)\n    si edad < 4 → devolver 0\n    si diaEspectador → devolver 4\n    si edad <= 12 → devolver 6\n    si edad >= 65 → devolver 5\n    devolver 9\n\nen main\n    leer n; leer "si"/"no"\n    total = 0\n    para i de 1 a n\n        precio = precioEntrada(leer edad, diaEspectador)\n        mostrar; total += precio',
+    'boolean diaEspectador = sc.next().equals("si");\n...\nint precio = precioEntrada(edad, diaEspectador);\nSystem.out.println("Entrada " + i + ": " + precio + "€");'
+  ],
+  solution: P(`int n = sc.nextInt();
+boolean diaEspectador = sc.next().equals("si");
+int total = 0;
+for (int i = 1; i <= n; i++) {
+    int edad = sc.nextInt();
+    int precio = precioEntrada(edad, diaEspectador);
+    System.out.println("Entrada " + i + ": " + precio + "€");
+    total += precio;
+}
+System.out.println("Total: " + total + "€");
+if (total >= 30) {
+    System.out.println("¡Palomitas gratis!");
+}`, `public static int precioEntrada(int edad, boolean diaEspectador) {
+    if (edad < 4) {
+        return 0;
+    }
+    if (diaEspectador) {
+        return 4;
+    }
+    if (edad <= 12) {
+        return 6;
+    }
+    if (edad >= 65) {
+        return 5;
+    }
+    return 9;
+}`)
+},
+/* ---------- 3. Contraseña segura: escribir métodos propios copiando un ejemplo ---------- */
+{
+  id: 'clave', title: '¿Contraseña segura?', concepts: ['métodos', 'boolean', 'char'],
+  statement: 'Lee una contraseña (una sola palabra) y revisa 5 requisitos, en este orden. Por cada uno que <b>no</b> cumpla, muestra su línea:<br><code>Falta: 8 caracteres o más</code><br><code>Falta: una mayúscula</code><br><code>Falta: una minúscula</code><br><code>Falta: un número</code><br><code>Falta: un símbolo</code> (cualquier cosa que no sea letra ni número)<br><br>Al final: <code>Seguridad: Fuerte (5 de 5)</code>. Es <code>Fuerte</code> con 5 requisitos cumplidos, <code>Media</code> con 3 o 4 y <code>Débil</code> con 2 o menos.<br><br>En la plantilla tienes <code>tieneMayuscula</code> ya hecho. Escribe tú los otros tres métodos siguiendo ese ejemplo.',
+  example: { in: 'Hola1234', out: 'Falta: un símbolo\nSeguridad: Media (4 de 5)' },
+  template: P('String clave = sc.next();\n' + HUECO, M_MAYUS + '\n\n// Te toca: escribe aquí tieneMinuscula, tieneNumero y tieneSimbolo.'),
+  tests: [
+    { in: 'Hola1234', out: 'Falta: un símbolo\nSeguridad: Media (4 de 5)' },
+    { in: 'hola', out: 'Falta: 8 caracteres o más\nFalta: una mayúscula\nFalta: un número\nFalta: un símbolo\nSeguridad: Débil (1 de 5)' },
+    { in: 'Mezcal#2026', out: 'Seguridad: Fuerte (5 de 5)' },
+    { in: '12345678', out: 'Falta: una mayúscula\nFalta: una minúscula\nFalta: un símbolo\nSeguridad: Débil (2 de 5)' },
+    { in: 'a-B', out: 'Falta: 8 caracteres o más\nFalta: un número\nSeguridad: Media (3 de 5)' }
+  ],
+  hints: [
+    'Los tres métodos que faltan son casi una copia de tieneMayuscula: solo cambia la pregunta del if. Character tiene isLowerCase(c), isDigit(c) e isLetterOrDigit(c). Un símbolo es lo que NO es letra ni número.',
+    'cumple = 0\nsi longitud >= 8 → cumple++   si no → mostrar "Falta: 8 caracteres o más"\nsi tieneMayuscula(clave) → cumple++   si no → mostrar su línea\n... igual con los otros tres ...\nsi cumple == 5 → Fuerte; si no, si cumple >= 3 → Media; si no → Débil',
+    'public static boolean tieneSimbolo(String s) {\n    for (int i = 0; i < s.length(); i++) {\n        if (!Character.isLetterOrDigit(s.charAt(i))) {\n            return true;\n        }\n    }\n    return false;\n}'
+  ],
+  solution: P(`String clave = sc.next();
+int cumple = 0;
+if (clave.length() >= 8) {
+    cumple++;
+} else {
+    System.out.println("Falta: 8 caracteres o más");
+}
+if (tieneMayuscula(clave)) {
+    cumple++;
+} else {
+    System.out.println("Falta: una mayúscula");
+}
+if (tieneMinuscula(clave)) {
+    cumple++;
+} else {
+    System.out.println("Falta: una minúscula");
+}
+if (tieneNumero(clave)) {
+    cumple++;
+} else {
+    System.out.println("Falta: un número");
+}
+if (tieneSimbolo(clave)) {
+    cumple++;
+} else {
+    System.out.println("Falta: un símbolo");
+}
+String nivel = "Débil";
+if (cumple == 5) {
+    nivel = "Fuerte";
+} else if (cumple >= 3) {
+    nivel = "Media";
+}
+System.out.println("Seguridad: " + nivel + " (" + cumple + " de 5)");`, M_MAYUS.split('\n').slice(1).join('\n') + `
+
+public static boolean tieneMinuscula(String s) {
+    for (int i = 0; i < s.length(); i++) {
+        if (Character.isLowerCase(s.charAt(i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+public static boolean tieneNumero(String s) {
+    for (int i = 0; i < s.length(); i++) {
+        if (Character.isDigit(s.charAt(i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+public static boolean tieneSimbolo(String s) {
+    for (int i = 0; i < s.length(); i++) {
+        if (!Character.isLetterOrDigit(s.charAt(i))) {
+            return true;
+        }
+    }
+    return false;
+}`)
+},
+/* ---------- 4. Compresor de texto: dos métodos que devuelven String ---------- */
+{
+  id: 'compresor', title: 'Compresor de texto', concepts: ['métodos', 'String', 'while'],
+  statement: 'Vas a programar un compresor sencillo. Lee un modo (<code>c</code> o <code>d</code>) y un texto sin espacios.<br><br>• Modo <code>c</code> (comprimir): cada grupo de letras iguales seguidas se cambia por la letra y cuántas veces se repite. <code>aaabccdddd</code> → <code>a3b1c2d4</code><br>• Modo <code>d</code> (descomprimir): el camino contrario. <code>a3b1c2d4</code> → <code>aaabccdddd</code><br><br>Muestra <code>Resultado: X</code>.<br><br>Ojo: una letra puede repetirse más de 9 veces (<code>z12</code> son doce zetas). Haz un método para cada modo; los dos reciben un String y devuelven otro.',
+  example: { in: 'c aaabccdddd', out: 'Resultado: a3b1c2d4' },
+  template: P('String modo = sc.next();\nString texto = sc.next();\n' + HUECO, `public static String comprimir(String s) {
+    String res = "";
+    // Recorre s contando cuántas letras iguales van seguidas
+    return res;
+}
+
+public static String descomprimir(String s) {
+    String res = "";
+    // Lee una letra, después su número (puede tener varias cifras) y repítela
+    return res;
+}`),
+  tests: [
+    { in: 'c aaabccdddd', out: 'Resultado: a3b1c2d4' },
+    { in: 'd a3b1c2d4', out: 'Resultado: aaabccdddd' },
+    { in: 'c abc', out: 'Resultado: a1b1c1' },
+    { in: 'c zzzzzzzzzzzzk', out: 'Resultado: z12k1' },
+    { in: 'd z12a1', out: 'Resultado: zzzzzzzzzzzza' },
+    { in: 'c x', out: 'Resultado: x1' }
+  ],
+  hints: [
+    'Para comprimir: un while que avanza por el texto y, dentro, otro while que cuenta mientras la letra siga siendo la misma. Para descomprimir: lee la letra y luego ve juntando cifras con numero = numero * 10 + cifra.',
+    'comprimir(s)\n    i = 0\n    mientras i < longitud\n        letra = s[i]; cuenta = 0\n        mientras i < longitud y s[i] == letra → cuenta++, i++\n        res += letra y cuenta\n\ndescomprimir(s)\n    i = 0\n    mientras i < longitud\n        letra = s[i]; i++\n        veces = 0\n        mientras i < longitud y s[i] es un dígito → veces = veces*10 + cifra, i++\n        añadir letra veces veces',
+    'while (i < s.length() && Character.isDigit(s.charAt(i))) {\n    veces = veces * 10 + (s.charAt(i) - \'0\');\n    i++;\n}'
+  ],
+  solution: P(`String modo = sc.next();
+String texto = sc.next();
+if (modo.equals("c")) {
+    System.out.println("Resultado: " + comprimir(texto));
+} else {
+    System.out.println("Resultado: " + descomprimir(texto));
+}`, `public static String comprimir(String s) {
+    String res = "";
+    int i = 0;
+    while (i < s.length()) {
+        char letra = s.charAt(i);
+        int cuenta = 0;
+        while (i < s.length() && s.charAt(i) == letra) {
+            cuenta++;
+            i++;
+        }
+        res += letra;
+        res += cuenta;
+    }
+    return res;
+}
+
+public static String descomprimir(String s) {
+    String res = "";
+    int i = 0;
+    while (i < s.length()) {
+        char letra = s.charAt(i);
+        i++;
+        int veces = 0;
+        while (i < s.length() && Character.isDigit(s.charAt(i))) {
+            veces = veces * 10 + (s.charAt(i) - '0');
+            i++;
+        }
+        for (int k = 0; k < veces; k++) {
+            res += letra;
+        }
+    }
+    return res;
+}`)
+},
+/* ---------- 5. Telégrafo Morse: un array como tabla de traducción ---------- */
+{
+  id: 'morse', title: 'Telégrafo Morse', concepts: ['arrays', 'char', 'String'],
+  statement: 'Lee una frase (letras sin tildes y espacios) con <code>nextLine()</code> y tradúcela a Morse. En la plantilla tienes el array <code>morse</code> con los 26 códigos, de la A a la Z.<br><br>• Escribe el código de cada letra seguido de un espacio.<br>• Cada espacio de la frase se convierte en <code>/</code> y un espacio.<br>• Da igual que la frase venga en mayúsculas o minúsculas.<br><br>En la línea siguiente muestra cuántos puntos y rayas has enviado: <code>Puntos: X, Rayas: Y</code>.',
+  example: { in: 'Hola Mundo', out: '.... --- .-.. .- / -- ..- -. -.. ---\nPuntos: 13, Rayas: 13' },
+  template: P(MORSE + '\n' + HUECO),
+  tests: [
+    { in: 'Hola Mundo', out: '.... --- .-.. .- / -- ..- -. -.. ---\nPuntos: 13, Rayas: 13' },
+    { in: 'SOS', out: '... --- ...\nPuntos: 6, Rayas: 3' },
+    { in: 'java', out: '.--- .- ...- .-\nPuntos: 6, Rayas: 6' },
+    { in: 'e t', out: '. / -\nPuntos: 1, Rayas: 1' }
+  ],
+  hints: [
+    'La letra te dice en qué posición del array está su código: (c - \'A\') vale 0 para la A, 1 para la B… Pasa antes la frase a mayúsculas con toUpperCase().',
+    'frase = leer línea en mayúsculas\npara cada carácter c\n    si c es espacio → imprimir "/ "\n    si no\n        codigo = morse[c - \'A\']\n        imprimir codigo y un espacio\n        recorrer codigo contando puntos y rayas\nsaltar de línea y mostrar los contadores',
+    'String codigo = morse[c - \'A\'];\nSystem.out.print(codigo + " ");\nfor (int j = 0; j < codigo.length(); j++) {\n    if (codigo.charAt(j) == \'.\') {\n        puntos++;\n    } else {\n        rayas++;\n    }\n}'
+  ],
+  solution: P(MORSE + `
+String frase = sc.nextLine().toUpperCase();
+int puntos = 0;
+int rayas = 0;
+for (int i = 0; i < frase.length(); i++) {
+    char c = frase.charAt(i);
+    if (c == ' ') {
+        System.out.print("/ ");
+    } else if (c >= 'A' && c <= 'Z') {
+        String codigo = morse[c - 'A'];
+        System.out.print(codigo + " ");
+        for (int j = 0; j < codigo.length(); j++) {
+            if (codigo.charAt(j) == '.') {
+                puntos++;
+            } else {
+                rayas++;
+            }
+        }
+    }
+}
+System.out.println();
+System.out.println("Puntos: " + puntos + ", Rayas: " + rayas);`)
+},
+/* ---------- 6. Números romanos: arrays paralelos dentro de un método ---------- */
+{
+  id: 'romanos', title: 'Números romanos', concepts: ['métodos', 'arrays paralelos', 'while'],
+  statement: 'Lee números enteros (entre 1 y 3999) hasta que llegue un <code>0</code>. Para cada uno muestra su equivalente en números romanos: <code>1994 = MCMXCIV</code>.<br><br>El truco está en los dos arrays de la plantilla: incluyen también las parejas «de resta» (900 = CM, 400 = CD, 90 = XC, 40 = XL, 9 = IX, 4 = IV). Con eso basta ir restando siempre el valor más grande que quepa.',
+  example: { in: '1994\n4\n0', out: '1994 = MCMXCIV\n4 = IV' },
+  template: P(HUECO, `public static String aRomano(int n) {
+    int[] valores = {1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1};
+    String[] letras = {"M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"};
+    String res = "";
+    // Mientras quepa valores[i] en n: añade letras[i] y réstalo
+    return res;
+}`),
+  tests: [
+    { in: '1994\n4\n0', out: '1994 = MCMXCIV\n4 = IV' },
+    { in: '2026\n0', out: '2026 = MMXXVI' },
+    { in: '3999\n58\n1\n0', out: '3999 = MMMCMXCIX\n58 = LVIII\n1 = I' },
+    { in: '444\n9\n40\n0', out: '444 = CDXLIV\n9 = IX\n40 = XL' }
+  ],
+  hints: [
+    'Es el mismo patrón que el cajero automático: recorre los valores de mayor a menor y, mientras el valor quepa en n, añade su letra y réstalo. En main, un while que lee hasta el 0.',
+    'aRomano(n)\n    para i de 0 al final de valores\n        mientras n >= valores[i]\n            res += letras[i]\n            n -= valores[i]\n    devolver res\n\nen main\n    leer n\n    mientras n != 0\n        mostrar n " = " aRomano(n)\n        leer n',
+    'for (int i = 0; i < valores.length; i++) {\n    while (n >= valores[i]) {\n        res += letras[i];\n        n -= valores[i];\n    }\n}'
+  ],
+  solution: P(`int n = sc.nextInt();
+while (n != 0) {
+    System.out.println(n + " = " + aRomano(n));
+    n = sc.nextInt();
+}`, `public static String aRomano(int n) {
+    int[] valores = {1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1};
+    String[] letras = {"M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"};
+    String res = "";
+    for (int i = 0; i < valores.length; i++) {
+        while (n >= valores[i]) {
+            res += letras[i];
+            n -= valores[i];
+        }
+    }
+    return res;
+}`)
+},
+/* ---------- 7. Collatz: reutilizar un método dentro de un bucle ---------- */
+{
+  id: 'collatz', title: 'La conjetura de Collatz', concepts: ['métodos', 'while', 'long'],
+  statement: 'Coge un número: si es par, divídelo entre 2; si es impar, multiplícalo por 3 y súmale 1. Repite. Nadie ha conseguido demostrarlo, pero siempre se acaba llegando a 1.<br><br>Ejemplo con el 6: 6 → 3 → 10 → 5 → 16 → 8 → 4 → 2 → 1. Son <b>8 pasos</b>.<br><br>Lee dos números <code>a</code> y <code>b</code> (a ≤ b) y busca, entre a y b incluidos, el número que más pasos tarda y el que menos:<br><code>Más larga: N (P pasos)</code><br><code>Más corta: N (P pasos)</code><br>Si hay empate, gana el número más pequeño.<br><br>Escribe un método <code>pasos</code> que reciba un número y devuelva cuántos pasos tarda. Dentro usa <code>long</code>: por el camino los números crecen mucho.',
+  example: { in: '1 10', out: 'Más larga: 9 (19 pasos)\nMás corta: 1 (0 pasos)' },
+  template: P(HUECO, `// Devuelve cuántos pasos tarda n en llegar a 1.
+public static int pasos(long n) {
+    int cuenta = 0;
+    // Mientras n no sea 1: par → mitad, impar → triple más 1
+    return cuenta;
+}`),
+  tests: [
+    { in: '1 10', out: 'Más larga: 9 (19 pasos)\nMás corta: 1 (0 pasos)' },
+    { in: '20 30', out: 'Más larga: 27 (111 pasos)\nMás corta: 20 (7 pasos)' },
+    { in: '7 7', out: 'Más larga: 7 (16 pasos)\nMás corta: 7 (16 pasos)' },
+    { in: '1 1000', out: 'Más larga: 871 (178 pasos)\nMás corta: 1 (0 pasos)' }
+  ],
+  hints: [
+    'Primero consigue que pasos(6) devuelva 8: pruébalo con un println en main. Después, lo de siempre para buscar un máximo y un mínimo, solo que lo que comparas es pasos(i).',
+    'pasos(n)\n    cuenta = 0\n    mientras n != 1\n        si n es par → n = n / 2\n        si no → n = 3 * n + 1\n        cuenta++\n    devolver cuenta\n\nen main\n    larga = a, corta = a, max = pasos(a), min = pasos(a)\n    para i de a+1 a b\n        p = pasos(i)\n        si p > max → max = p, larga = i\n        si p < min → min = p, corta = i',
+    'int p = pasos(i);\nif (p > maxPasos) {\n    maxPasos = p;\n    larga = i;\n}\n// Con > (y no >=) el empate se lo queda el número más pequeño'
+  ],
+  solution: P(`int a = sc.nextInt();
+int b = sc.nextInt();
+int larga = a;
+int corta = a;
+int maxPasos = pasos(a);
+int minPasos = pasos(a);
+for (int i = a + 1; i <= b; i++) {
+    int p = pasos(i);
+    if (p > maxPasos) {
+        maxPasos = p;
+        larga = i;
+    }
+    if (p < minPasos) {
+        minPasos = p;
+        corta = i;
+    }
+}
+System.out.println("Más larga: " + larga + " (" + maxPasos + " pasos)");
+System.out.println("Más corta: " + corta + " (" + minPasos + " pasos)");`, `public static int pasos(long n) {
+    int cuenta = 0;
+    while (n != 1) {
+        if (n % 2 == 0) {
+            n = n / 2;
+        } else {
+            n = 3 * n + 1;
+        }
+        cuenta++;
+    }
+    return cuenta;
+}`)
+},
+/* ---------- 8. La cuenta, por favor: método con double y printf ---------- */
+{
+  id: 'lacuenta', title: 'La cuenta, por favor', concepts: ['métodos', 'double', 'printf'],
+  statement: 'Una mesa pide la cuenta. Lee cuántas líneas tiene el pedido (<code>n</code>) y, de cada una, <code>cantidad nombre precio</code> (el nombre es una palabra y el precio lleva punto decimal). Al final lee entre cuántas personas se paga.<br><br>Hay happy hour: <b>las margaritas van a 2×1</b> (de cada 2, se cobra 1; si son 3, se cobran 2).<br><br>Muestra, con dos decimales:<br>• una línea por producto: <code>3 x margarita = 16.00</code><br>• <code>Subtotal: X</code><br>• <code>Propina: X</code> (el 10 % del subtotal)<br>• <code>Total: X</code><br>• <code>Cada uno: X</code><br><br>Haz un método <code>importeLinea</code> que reciba cantidad, nombre y precio y devuelva lo que cuesta esa línea.',
+  example: { in: '3\n2 taco 3.50\n3 margarita 8\n1 agua 2\n3', out: '2 x taco = 7.00\n3 x margarita = 16.00\n1 x agua = 2.00\nSubtotal: 25.00\nPropina: 2.50\nTotal: 27.50\nCada uno: 9.17' },
+  template: P(HUECO, `// Devuelve lo que cuesta una línea del pedido (ojo con las margaritas).
+public static double importeLinea(int cantidad, String nombre, double precio) {
+    return 0;
+}`),
+  tests: [
+    { in: '3\n2 taco 3.50\n3 margarita 8\n1 agua 2\n3', out: '2 x taco = 7.00\n3 x margarita = 16.00\n1 x agua = 2.00\nSubtotal: 25.00\nPropina: 2.50\nTotal: 27.50\nCada uno: 9.17' },
+    { in: '1\n1 cafe 1.20\n1', out: '1 x cafe = 1.20\nSubtotal: 1.20\nPropina: 0.12\nTotal: 1.32\nCada uno: 1.32' },
+    { in: '2\n4 margarita 7.50\n1 nachos 9.50\n4', out: '4 x margarita = 15.00\n1 x nachos = 9.50\nSubtotal: 24.50\nPropina: 2.45\nTotal: 26.95\nCada uno: 6.74' },
+    { in: '2\n1 margarita 8\n5 taco 2\n2', out: '1 x margarita = 8.00\n5 x taco = 10.00\nSubtotal: 18.00\nPropina: 1.80\nTotal: 19.80\nCada uno: 9.90' }
+  ],
+  hints: [
+    'Las margaritas que se cobran son cantidad - cantidad / 2 (división entera: con 3 se regala 1, con 4 se regalan 2). Los textos se comparan con equals. Para imprimir varias cosas con formato, printf admite varios huecos: %d entero, %s texto, %.2f decimal.',
+    'importeLinea(cantidad, nombre, precio)\n    cobradas = cantidad\n    si nombre es "margarita" → cobradas = cantidad - cantidad / 2\n    devolver cobradas * precio\n\nen main\n    subtotal = 0\n    repetir n veces\n        leer cantidad, nombre, precio\n        importe = importeLinea(...)\n        mostrar la línea; subtotal += importe\n    leer personas\n    propina = subtotal * 0.10; total = subtotal + propina',
+    'System.out.printf("%d x %s = %.2f%n", cantidad, nombre, importe);\n...\nSystem.out.printf("Cada uno: %.2f%n", total / personas);'
+  ],
+  solution: P(`int n = sc.nextInt();
+double subtotal = 0;
+for (int i = 0; i < n; i++) {
+    int cantidad = sc.nextInt();
+    String nombre = sc.next();
+    double precio = sc.nextDouble();
+    double importe = importeLinea(cantidad, nombre, precio);
+    System.out.printf("%d x %s = %.2f%n", cantidad, nombre, importe);
+    subtotal += importe;
+}
+int personas = sc.nextInt();
+double propina = subtotal * 0.10;
+double total = subtotal + propina;
+System.out.printf("Subtotal: %.2f%n", subtotal);
+System.out.printf("Propina: %.2f%n", propina);
+System.out.printf("Total: %.2f%n", total);
+System.out.printf("Cada uno: %.2f%n", total / personas);`, `public static double importeLinea(int cantidad, String nombre, double precio) {
+    int cobradas = cantidad;
+    if (nombre.equals("margarita")) {
+        cobradas = cantidad - cantidad / 2;
+    }
+    return cobradas * precio;
+}`)
+},
+/* ---------- 9. Blackjack: un método que recibe un array ---------- */
+{
+  id: 'blackjack', title: 'Blackjack', concepts: ['métodos', 'arrays', 'String'],
+  statement: 'Lee la mano del jugador (cuántas cartas y las cartas) y después la de la banca, igual. Las cartas son <code>A 2 3 4 5 6 7 8 9 10 J Q K</code>.<br><br>Valor de una mano: las figuras (J, Q, K) valen 10; el as vale 11, pero si con eso te pasas de 21 vale 1; el resto, su número.<br><br>Muestra, en este orden:<br>• <code>Jugador: X</code><br>• <code>¡Blackjack!</code> solo si el jugador suma 21 con dos cartas<br>• <code>Banca: Y</code><br>• el resultado: si el jugador pasa de 21, <code>Te pasas. Gana la banca</code>; si no, si la banca pasa de 21, <code>La banca se pasa. ¡Ganas!</code>; si no, <code>¡Ganas!</code>, <code>Gana la banca</code> o <code>Empate</code> según quién tenga más.<br><br>Escribe un método <code>valorMano</code> que reciba un <code>String[]</code> y devuelva el valor. Lo usarás dos veces.',
+  example: { in: '2 A K\n3 9 5 5', out: 'Jugador: 21\n¡Blackjack!\nBanca: 19\n¡Ganas!' },
+  template: P(HUECO, `// Devuelve cuánto vale una mano de cartas.
+public static int valorMano(String[] cartas) {
+    int total = 0;
+    // Suma cada carta. Pista: cuenta cuántos ases llevas valiendo 11
+    return total;
+}`),
+  tests: [
+    { in: '2 A K\n3 9 5 5', out: 'Jugador: 21\n¡Blackjack!\nBanca: 19\n¡Ganas!' },
+    { in: '3 A A 9\n2 10 Q', out: 'Jugador: 21\nBanca: 20\n¡Ganas!' },
+    { in: '3 K 8 5\n2 2 3', out: 'Jugador: 23\nBanca: 5\nTe pasas. Gana la banca' },
+    { in: '2 9 8\n4 5 5 A 6', out: 'Jugador: 17\nBanca: 17\nEmpate' },
+    { in: '2 10 7\n3 K 6 9', out: 'Jugador: 17\nBanca: 25\nLa banca se pasa. ¡Ganas!' },
+    { in: '2 5 6\n2 A 9', out: 'Jugador: 11\nBanca: 20\nGana la banca' }
+  ],
+  hints: [
+    'Suma todos los ases como 11 y apunta cuántos llevas. Al terminar, mientras el total pase de 21 y te queden ases, resta 10 (ese as pasa a valer 1). Los números se sacan del texto con Integer.parseInt(carta).',
+    'valorMano(cartas)\n    total = 0, ases = 0\n    para cada carta\n        si es "A" → total += 11, ases++\n        si es "J", "Q" o "K" → total += 10\n        si no → total += número de la carta\n    mientras total > 21 y ases > 0 → total -= 10, ases--\n    devolver total\n\nen main\n    leer n y las n cartas en un String[]; igual con la banca\n    vj = valorMano(jugador); vb = valorMano(banca)',
+    'while (total > 21 && ases > 0) {\n    total -= 10;\n    ases--;\n}\nreturn total;'
+  ],
+  solution: P(`int n = sc.nextInt();
+String[] jugador = new String[n];
+for (int i = 0; i < n; i++) {
+    jugador[i] = sc.next();
+}
+int m = sc.nextInt();
+String[] banca = new String[m];
+for (int i = 0; i < m; i++) {
+    banca[i] = sc.next();
+}
+int vj = valorMano(jugador);
+int vb = valorMano(banca);
+System.out.println("Jugador: " + vj);
+if (vj == 21 && n == 2) {
+    System.out.println("¡Blackjack!");
+}
+System.out.println("Banca: " + vb);
+if (vj > 21) {
+    System.out.println("Te pasas. Gana la banca");
+} else if (vb > 21) {
+    System.out.println("La banca se pasa. ¡Ganas!");
+} else if (vj > vb) {
+    System.out.println("¡Ganas!");
+} else if (vb > vj) {
+    System.out.println("Gana la banca");
+} else {
+    System.out.println("Empate");
+}`, `public static int valorMano(String[] cartas) {
+    int total = 0;
+    int ases = 0;
+    for (String carta : cartas) {
+        if (carta.equals("A")) {
+            total += 11;
+            ases++;
+        } else if (carta.equals("J") || carta.equals("Q") || carta.equals("K")) {
+            total += 10;
+        } else {
+            total += Integer.parseInt(carta);
+        }
+    }
+    while (total > 21 && ases > 0) {
+        total -= 10;
+        ases--;
+    }
+    return total;
+}`)
+},
+/* ---------- 10. Bingo: dos matrices que van a la par ---------- */
+{
+  id: 'bingo', title: '¡Bingo!', concepts: ['arrays 2D', 'boolean', 'while'],
+  statement: 'Lee tu cartón: 3 filas de 3 números distintos. Después van saliendo bolas, una a una, hasta que cantes bingo o llegue un <code>0</code> (se acabó el sorteo).<br><br>• La primera vez que completes una fila entera: <code>¡Línea! (bola N)</code>, donde N es cuántas bolas han salido hasta ese momento. Solo se canta una línea.<br>• Cuando tengas los 9 números: <code>¡Bingo! (bola N)</code> y dejas de leer.<br>• Si el sorteo acaba antes: <code>Sin bingo. Te faltan K</code>.<br><br>Usa una segunda matriz <code>boolean[][] marcado</code> del mismo tamaño que el cartón.',
+  example: { in: '5 12 23\n8 17 30\n1 14 29\n12 40 5 23 8 0', out: '¡Línea! (bola 4)\nSin bingo. Te faltan 5' },
+  template: P('int[][] carton = new int[3][3];\nboolean[][] marcado = new boolean[3][3];\n' + HUECO),
+  tests: [
+    { in: '5 12 23\n8 17 30\n1 14 29\n12 40 5 23 8 0', out: '¡Línea! (bola 4)\nSin bingo. Te faltan 5' },
+    { in: '5 12 23\n8 17 30\n1 14 29\n12 40 5 23 8 99 17 30 1 14 29', out: '¡Línea! (bola 4)\n¡Bingo! (bola 11)' },
+    { in: '5 12 23\n8 17 30\n1 14 29\n8 17 1 0', out: 'Sin bingo. Te faltan 6' },
+    { in: '5 12 23\n8 17 30\n1 14 29\n1 14 29 5 12 23 8 17 30 77', out: '¡Línea! (bola 3)\n¡Bingo! (bola 9)' },
+    { in: '7 8 9\n4 5 6\n1 2 3\n0', out: 'Sin bingo. Te faltan 9' }
+  ],
+  hints: [
+    'Por cada bola: búscala en el cartón con dos for y, si está, marca esa casilla y suma un acierto. Después mira si alguna fila tiene sus tres casillas marcadas. Una variable boolean te sirve para no cantar línea dos veces.',
+    'leer cartón\nbolas = 0, aciertos = 0, linea = falso\nbola = leer\nmientras bola != 0 y aciertos < 9\n    bolas++\n    buscar bola en el cartón → marcar, aciertos++\n    si no linea y alguna fila está completa → linea = verdadero, cantar\n    si aciertos == 9 → cantar bingo\n    si no → bola = leer\nsi aciertos < 9 → "Sin bingo. Te faltan " (9 - aciertos)',
+    'if (!linea) {\n    for (int f = 0; f < 3; f++) {\n        if (marcado[f][0] && marcado[f][1] && marcado[f][2]) {\n            linea = true;\n        }\n    }\n    if (linea) {\n        System.out.println("¡Línea! (bola " + bolas + ")");\n    }\n}'
+  ],
+  solution: P(`int[][] carton = new int[3][3];
+boolean[][] marcado = new boolean[3][3];
+for (int f = 0; f < 3; f++) {
+    for (int c = 0; c < 3; c++) {
+        carton[f][c] = sc.nextInt();
+    }
+}
+int bolas = 0;
+int aciertos = 0;
+boolean linea = false;
+int bola = sc.nextInt();
+while (bola != 0 && aciertos < 9) {
+    bolas++;
+    for (int f = 0; f < 3; f++) {
+        for (int c = 0; c < 3; c++) {
+            if (carton[f][c] == bola && !marcado[f][c]) {
+                marcado[f][c] = true;
+                aciertos++;
+            }
+        }
+    }
+    if (!linea) {
+        for (int f = 0; f < 3; f++) {
+            if (filaCompleta(marcado, f)) {
+                linea = true;
+            }
+        }
+        if (linea) {
+            System.out.println("¡Línea! (bola " + bolas + ")");
+        }
+    }
+    if (aciertos == 9) {
+        System.out.println("¡Bingo! (bola " + bolas + ")");
+    } else {
+        bola = sc.nextInt();
+    }
+}
+if (aciertos < 9) {
+    System.out.println("Sin bingo. Te faltan " + (9 - aciertos));
+}`, `public static boolean filaCompleta(boolean[][] marcado, int f) {
+    return marcado[f][0] && marcado[f][1] && marcado[f][2];
+}`)
+},
+/* ---------- 11. Laberinto: moverse por una matriz sin salirse ---------- */
+{
+  id: 'laberinto', title: 'Escapa del laberinto', concepts: ['arrays 2D', 'switch', 'char'],
+  statement: 'Lee las filas <code>F</code> y columnas <code>C</code> de un laberinto y después F líneas con: <code>#</code> muro, <code>.</code> pasillo, <code>E</code> entrada (ahí empiezas) y <code>S</code> salida. Por último, una palabra con tus movimientos: <code>N</code> arriba, <code>S</code> abajo, <code>E</code> derecha, <code>O</code> izquierda.<br><br>Para cada movimiento:<br>• si te llevaría contra un muro o fuera del mapa, no te mueves y cuenta como <b>choque</b><br>• si no, avanzas (cuenta como <b>paso</b>) y dejas una huella <code>*</code> en el pasillo que pisas<br>• si llegas a la salida, se acabó: no hagas más movimientos<br><br>Muestra <code>¡Has salido en P pasos!</code> o <code>Atrapado en (fila, columna)</code>, después <code>Choques: K</code> y, por último, el mapa con tus huellas.',
+  example: { in: '4 5\nE.#..\n.##.#\n....S\n#.#..\nSSEEEE', out: '¡Has salido en 6 pasos!\nChoques: 0\nE.#..\n*##.#\n****S\n#.#..' },
+  template: P('int F = sc.nextInt();\nint C = sc.nextInt();\nchar[][] mapa = new char[F][C];\n' + HUECO),
+  tests: [
+    { in: '4 5\nE.#..\n.##.#\n....S\n#.#..\nSSEEEE', out: '¡Has salido en 6 pasos!\nChoques: 0\nE.#..\n*##.#\n****S\n#.#..' },
+    { in: '4 5\nE.#..\n.##.#\n....S\n#.#..\nESSOEEEE', out: 'Atrapado en (0, 1)\nChoques: 5\nE*#..\n.##.#\n....S\n#.#..' },
+    { in: '4 5\nE.#..\n.##.#\n....S\n#.#..\nNSSEEEEEOO', out: '¡Has salido en 6 pasos!\nChoques: 1\nE.#..\n*##.#\n****S\n#.#..' },
+    { in: '1 3\nE.S\nEE', out: '¡Has salido en 2 pasos!\nChoques: 0\nE*S' },
+    { in: '3 3\n#S#\n#.#\n#E#\nOENN', out: '¡Has salido en 2 pasos!\nChoques: 2\n#S#\n#*#\n#E#' }
+  ],
+  hints: [
+    'Guarda tu posición en dos variables (fila y columna). Para cada movimiento calcula primero la casilla a la que irías (nf, nc) y comprueba ANTES de moverte que existe y que no es un muro. Si miras mapa[nf][nc] estando fuera, salta ArrayIndexOutOfBounds.',
+    'leer mapa y, al leer, apuntar dónde está la E → f, c\npara cada letra de los movimientos (mientras no hayas salido)\n    nf = f, nc = c\n    según la letra: N → nf--, S → nf++, E → nc++, O → nc--\n    si fuera del mapa o es muro → choques++\n    si no\n        f = nf, c = nc, pasos++\n        si es S → has salido\n        si es pasillo → dejar huella *\nmostrar resultado, choques y el mapa',
+    'if (nf < 0 || nf >= F || nc < 0 || nc >= C || mapa[nf][nc] == \'#\') {\n    choques++;\n} else {\n    f = nf;\n    c = nc;\n    pasos++;\n    ...\n}'
+  ],
+  solution: P(`int F = sc.nextInt();
+int C = sc.nextInt();
+char[][] mapa = new char[F][C];
+int f = 0;
+int c = 0;
+for (int i = 0; i < F; i++) {
+    String linea = sc.next();
+    for (int j = 0; j < C; j++) {
+        mapa[i][j] = linea.charAt(j);
+        if (mapa[i][j] == 'E') {
+            f = i;
+            c = j;
+        }
+    }
+}
+String mov = sc.next();
+int pasos = 0;
+int choques = 0;
+boolean fuera = false;
+for (int i = 0; i < mov.length() && !fuera; i++) {
+    int nf = f;
+    int nc = c;
+    switch (mov.charAt(i)) {
+        case 'N':
+            nf--;
+            break;
+        case 'S':
+            nf++;
+            break;
+        case 'E':
+            nc++;
+            break;
+        case 'O':
+            nc--;
+            break;
+    }
+    if (nf < 0 || nf >= F || nc < 0 || nc >= C || mapa[nf][nc] == '#') {
+        choques++;
+    } else {
+        f = nf;
+        c = nc;
+        pasos++;
+        if (mapa[f][c] == 'S') {
+            fuera = true;
+        } else if (mapa[f][c] == '.') {
+            mapa[f][c] = '*';
+        }
+    }
+}
+if (fuera) {
+    System.out.println("¡Has salido en " + pasos + " pasos!");
+} else {
+    System.out.println("Atrapado en (" + f + ", " + c + ")");
+}
+System.out.println("Choques: " + choques);
+for (int i = 0; i < F; i++) {
+    String fila = "";
+    for (int j = 0; j < C; j++) {
+        fila += mapa[i][j];
+    }
+    System.out.println(fila);
+}`)
+},
+/* ---------- 12. Mascota virtual: llevar un estado que cambia con órdenes ---------- */
+{
+  id: 'mascota', title: 'Mascota virtual', concepts: ['métodos', 'switch', 'while'],
+  statement: 'Tu mascota empieza con <code>hambre 5</code>, <code>energía 5</code> y <code>alegría 5</code>. Los tres valores van siempre de 0 a 10: nunca bajan de 0 ni pasan de 10.<br><br>Lee órdenes, una por línea:<br>• <code>comer</code>: hambre −3, energía +1<br>• <code>jugar</code>: alegría +3, energía −2, hambre +2. Si tiene menos de 2 de energía no juega: <code>Está demasiado cansada para jugar</code><br>• <code>dormir</code>: energía +4, hambre +1, alegría −1<br>• <code>fin</code>: termina<br>• otra cosa: <code>No te entiendo</code><br><br>Después de comer, jugar o dormir muestra <code>Hambre: H | Energía: E | Alegría: A</code>. Y entonces, si el hambre ha llegado a 10: <code>Tu mascota se ha escapado a buscar comida</code>; si no, si la energía ha llegado a 0: <code>Tu mascota se ha quedado frita</code>. En los dos casos el programa termina ahí.<br><br>Si se llega a <code>fin</code>: <code>Estado final: feliz</code> (alegría 7 o más y hambre 4 o menos), <code>Estado final: triste</code> (alegría 3 o menos) o <code>Estado final: normal</code>.<br><br>Escribe un método <code>limitar</code> que reciba un número y lo devuelva metido entre 0 y 10.',
+  example: { in: 'jugar\ncomer\nfin', out: 'Hambre: 7 | Energía: 3 | Alegría: 8\nHambre: 4 | Energía: 4 | Alegría: 8\nEstado final: feliz' },
+  template: P('int hambre = 5;\nint energia = 5;\nint alegria = 5;\n' + HUECO, `// Devuelve v, pero nunca menos de 0 ni más de 10.
+public static int limitar(int v) {
+    return v;
+}`),
+  tests: [
+    { in: 'jugar\ncomer\nfin', out: 'Hambre: 7 | Energía: 3 | Alegría: 8\nHambre: 4 | Energía: 4 | Alegría: 8\nEstado final: feliz' },
+    { in: 'jugar\njugar\njugar\ndormir\ncomer', out: 'Hambre: 7 | Energía: 3 | Alegría: 8\nHambre: 9 | Energía: 1 | Alegría: 10\nEstá demasiado cansada para jugar\nHambre: 10 | Energía: 5 | Alegría: 9\nTu mascota se ha escapado a buscar comida' },
+    { in: 'bailar\ndormir\ndormir\nfin', out: 'No te entiendo\nHambre: 6 | Energía: 9 | Alegría: 4\nHambre: 7 | Energía: 10 | Alegría: 3\nEstado final: triste' },
+    { in: 'jugar\ncomer\njugar\njugar', out: 'Hambre: 7 | Energía: 3 | Alegría: 8\nHambre: 4 | Energía: 4 | Alegría: 8\nHambre: 6 | Energía: 2 | Alegría: 10\nHambre: 8 | Energía: 0 | Alegría: 10\nTu mascota se ha quedado frita' },
+    { in: 'comer\ncomer\nfin', out: 'Hambre: 2 | Energía: 6 | Alegría: 5\nHambre: 0 | Energía: 7 | Alegría: 5\nEstado final: normal' }
+  ],
+  hints: [
+    'Un while que sigue mientras no hayas terminado, con un switch dentro para la orden. Cambia los valores sin preocuparte y, justo después, pásalos los tres por limitar: hambre = limitar(hambre);',
+    'terminado = falso\nmientras no terminado\n    leer orden; cambio = falso\n    según orden\n        comer → cambiar valores, cambio = verdadero\n        jugar → si energía < 2 avisar; si no cambiar, cambio = verdadero\n        dormir → cambiar, cambio = verdadero\n        fin → mostrar estado final, terminado = verdadero\n        otro → "No te entiendo"\n    si cambio\n        limitar los tres y mostrarlos\n        si hambre == 10 → se escapa, terminado\n        si no, si energía == 0 → frita, terminado',
+    'public static int limitar(int v) {\n    if (v < 0) {\n        return 0;\n    }\n    if (v > 10) {\n        return 10;\n    }\n    return v;\n}'
+  ],
+  solution: P(`int hambre = 5;
+int energia = 5;
+int alegria = 5;
+boolean terminado = false;
+while (!terminado) {
+    String orden = sc.next();
+    boolean cambio = false;
+    switch (orden) {
+        case "comer":
+            hambre -= 3;
+            energia += 1;
+            cambio = true;
+            break;
+        case "jugar":
+            if (energia < 2) {
+                System.out.println("Está demasiado cansada para jugar");
+            } else {
+                alegria += 3;
+                energia -= 2;
+                hambre += 2;
+                cambio = true;
+            }
+            break;
+        case "dormir":
+            energia += 4;
+            hambre += 1;
+            alegria -= 1;
+            cambio = true;
+            break;
+        case "fin":
+            if (alegria >= 7 && hambre <= 4) {
+                System.out.println("Estado final: feliz");
+            } else if (alegria <= 3) {
+                System.out.println("Estado final: triste");
+            } else {
+                System.out.println("Estado final: normal");
+            }
+            terminado = true;
+            break;
+        default:
+            System.out.println("No te entiendo");
+    }
+    if (cambio) {
+        hambre = limitar(hambre);
+        energia = limitar(energia);
+        alegria = limitar(alegria);
+        System.out.println("Hambre: " + hambre + " | Energía: " + energia + " | Alegría: " + alegria);
+        if (hambre == 10) {
+            System.out.println("Tu mascota se ha escapado a buscar comida");
+            terminado = true;
+        } else if (energia == 0) {
+            System.out.println("Tu mascota se ha quedado frita");
+            terminado = true;
+        }
+    }
+}`, `public static int limitar(int v) {
+    if (v < 0) {
+        return 0;
+    }
+    if (v > 10) {
+        return 10;
+    }
+    return v;
+}`)
+},
+/* ---------- 13. Combate contra el dragón: turnos, reglas y un método para el golpe ---------- */
+{
+  id: 'dragon', title: 'Combate contra el dragón', concepts: ['métodos', 'while', 'switch'],
+  statement: 'Tu héroe tiene <code>50</code> de vida y <code>2</code> pociones. El dragón tiene <code>60</code> de vida. En cada turno lees tu acción:<br>• <code>atacar</code>: el dragón pierde 15<br>• <code>defender</code>: este turno recibes la mitad del golpe<br>• <code>curar</code>: gastas una poción y recuperas 20 (sin pasar de 50). Sin pociones: <code>No te quedan pociones</code> y pierdes el turno<br>• otra cosa: <code>Acción no válida</code>. No cuenta como turno y el dragón no ataca<br><br>Después de tu acción, si el dragón sigue vivo, te golpea: <b>10</b> de daño, pero en los turnos múltiplos de 3 lanza fuego: <b>30</b>. Si te defendías, la mitad.<br><br>Al acabar cada turno: <code>Turno T: Héroe H | Dragón D</code> (la vida nunca baja de 0). El combate sigue hasta que uno llegue a 0:<br><code>¡Has vencido al dragón en T turnos!</code> o <code>El dragón te ha derrotado</code><br><br>Escribe un método <code>golpeDragon</code> que reciba el turno y si te defiendes, y devuelva el daño.',
+  example: { in: 'atacar\natacar\ndefender\natacar\natacar', out: 'Turno 1: Héroe 40 | Dragón 45\nTurno 2: Héroe 30 | Dragón 30\nTurno 3: Héroe 15 | Dragón 30\nTurno 4: Héroe 5 | Dragón 15\nTurno 5: Héroe 5 | Dragón 0\n¡Has vencido al dragón en 5 turnos!' },
+  template: P('int heroe = 50;\nint dragon = 60;\nint pociones = 2;\nint turno = 0;\n' + HUECO, `// Devuelve el daño que hace el dragón en ese turno.
+public static int golpeDragon(int turno, boolean defendiendo) {
+    return 10;
+}`),
+  tests: [
+    { in: 'atacar\natacar\ndefender\natacar\natacar', out: 'Turno 1: Héroe 40 | Dragón 45\nTurno 2: Héroe 30 | Dragón 30\nTurno 3: Héroe 15 | Dragón 30\nTurno 4: Héroe 5 | Dragón 15\nTurno 5: Héroe 5 | Dragón 0\n¡Has vencido al dragón en 5 turnos!' },
+    { in: 'atacar\natacar\natacar', out: 'Turno 1: Héroe 40 | Dragón 45\nTurno 2: Héroe 30 | Dragón 30\nTurno 3: Héroe 0 | Dragón 15\nEl dragón te ha derrotado' },
+    { in: 'atacar\natacar\ndefender\ncurar\nbailar\natacar\ncurar\natacar', out: 'Turno 1: Héroe 40 | Dragón 45\nTurno 2: Héroe 30 | Dragón 30\nTurno 3: Héroe 15 | Dragón 30\nTurno 4: Héroe 25 | Dragón 30\nAcción no válida\nTurno 5: Héroe 15 | Dragón 15\nTurno 6: Héroe 5 | Dragón 15\nTurno 7: Héroe 5 | Dragón 0\n¡Has vencido al dragón en 7 turnos!' },
+    { in: 'curar\ncurar\ncurar\natacar', out: 'Turno 1: Héroe 40 | Dragón 60\nTurno 2: Héroe 40 | Dragón 60\nNo te quedan pociones\nTurno 3: Héroe 10 | Dragón 60\nTurno 4: Héroe 0 | Dragón 45\nEl dragón te ha derrotado' }
+  ],
+  hints: [
+    'Un while que dure mientras los dos estén vivos. Dentro: lee la acción, aplícala con un switch y, si era válida, suma un turno y deja que el dragón golpee (solo si sigue vivo). El turno 3 con fuego te tumba si no te defiendes o te curas a tiempo.',
+    'golpeDragon(turno, defendiendo)\n    golpe = 10\n    si turno % 3 == 0 → golpe = 30\n    si defendiendo → golpe = golpe / 2\n    devolver golpe\n\nmientras heroe > 0 y dragon > 0\n    leer acción; defendiendo = falso; valida = verdadero\n    según acción: atacar / defender / curar / otra → valida = falso\n    si valida\n        turno++\n        si dragon > 0 → heroe -= golpeDragon(turno, defendiendo)\n        si heroe < 0 → heroe = 0\n        mostrar el turno',
+    'case "curar":\n    if (pociones > 0) {\n        pociones--;\n        heroe = Math.min(50, heroe + 20);\n    } else {\n        System.out.println("No te quedan pociones");\n    }\n    break;'
+  ],
+  solution: P(`int heroe = 50;
+int dragon = 60;
+int pociones = 2;
+int turno = 0;
+while (heroe > 0 && dragon > 0) {
+    String accion = sc.next();
+    boolean defendiendo = false;
+    boolean valida = true;
+    switch (accion) {
+        case "atacar":
+            dragon -= 15;
+            break;
+        case "defender":
+            defendiendo = true;
+            break;
+        case "curar":
+            if (pociones > 0) {
+                pociones--;
+                heroe = Math.min(50, heroe + 20);
+            } else {
+                System.out.println("No te quedan pociones");
+            }
+            break;
+        default:
+            valida = false;
+            System.out.println("Acción no válida");
+    }
+    if (valida) {
+        turno++;
+        if (dragon < 0) {
+            dragon = 0;
+        }
+        if (dragon > 0) {
+            heroe -= golpeDragon(turno, defendiendo);
+            if (heroe < 0) {
+                heroe = 0;
+            }
+        }
+        System.out.println("Turno " + turno + ": Héroe " + heroe + " | Dragón " + dragon);
+    }
+}
+if (dragon == 0) {
+    System.out.println("¡Has vencido al dragón en " + turno + " turnos!");
+} else {
+    System.out.println("El dragón te ha derrotado");
+}`, `public static int golpeDragon(int turno, boolean defendiendo) {
+    int golpe = 10;
+    if (turno % 3 == 0) {
+        golpe = 30;
+    }
+    if (defendiendo) {
+        golpe = golpe / 2;
+    }
+    return golpe;
+}`)
+},
+/* ---------- 14. El juego de la vida: calcular un tablero nuevo a partir del anterior ---------- */
+{
+  id: 'vida', title: 'El juego de la vida', concepts: ['arrays 2D', 'métodos', 'for anidado'],
+  statement: 'Un tablero de células: <code>#</code> viva, <code>.</code> muerta. Lee filas <code>F</code>, columnas <code>C</code> y generaciones <code>G</code>, y después las F líneas del tablero.<br><br>En cada generación, todas las casillas cambian <b>a la vez</b> según cuántas vecinas vivas tienen (las 8 de alrededor; fuera del tablero no hay nada):<br>• una viva con 2 o 3 vecinas sigue viva; con menos o con más, muere<br>• una muerta con exactamente 3 vecinas nace<br><br>Muestra el tablero después de G generaciones y, debajo, <code>Vivas: N</code>.<br><br>Dos claves: un método <code>vecinas</code> que cuente las vecinas vivas de una casilla, y calcular cada generación en un <b>tablero nuevo</b>. Si cambias el tablero mientras lo recorres, las cuentas de las siguientes casillas salen mal.',
+  example: { in: '5 5 1\n.....\n..#..\n..#..\n..#..\n.....', out: '.....\n.....\n.###.\n.....\n.....\nVivas: 3' },
+  template: P('int F = sc.nextInt();\nint C = sc.nextInt();\nint G = sc.nextInt();\nchar[][] t = new char[F][C];\n' + HUECO, `// Devuelve cuántas vecinas vivas tiene la casilla (f, c).
+public static int vecinas(char[][] t, int f, int c) {
+    int n = 0;
+    // Es el mismo recorrido que hiciste en el Buscaminas
+    return n;
+}`),
+  tests: [
+    { in: '5 5 1\n.....\n..#..\n..#..\n..#..\n.....', out: '.....\n.....\n.###.\n.....\n.....\nVivas: 3' },
+    { in: '5 5 2\n.....\n..#..\n..#..\n..#..\n.....', out: '.....\n..#..\n..#..\n..#..\n.....\nVivas: 3' },
+    { in: '6 6 4\n.#....\n..#...\n###...\n......\n......\n......', out: '......\n..#...\n...#..\n.###..\n......\n......\nVivas: 5' },
+    { in: '4 4 3\n....\n.##.\n.##.\n....', out: '....\n.##.\n.##.\n....\nVivas: 4' },
+    { in: '1 3 1\n##.', out: '...\nVivas: 0' },
+    { in: '3 3 1\n##.\n#..\n...', out: '##.\n##.\n...\nVivas: 4' }
+  ],
+  hints: [
+    'Dentro del bucle de generaciones crea char[][] nuevo = new char[F][C]; rellénalo mirando solo el tablero viejo y, al acabar, haz t = nuevo;. El tamaño de una matriz que te llega como parámetro se saca con t.length (filas) y t[0].length (columnas).',
+    'vecinas(t, f, c)\n    n = 0\n    para df de -1 a 1, para dc de -1 a 1\n        si no es la propia casilla, está dentro del tablero y es # → n++\n    devolver n\n\nrepetir G veces\n    nuevo = tablero vacío\n    para cada f, c\n        v = vecinas(t, f, c)\n        si t[f][c] es # y v es 2 o 3 → nuevo = #\n        si no, si t[f][c] es . y v == 3 → nuevo = #\n        si no → nuevo = .\n    t = nuevo',
+    'int nf = f + df;\nint nc = c + dc;\nif ((df != 0 || dc != 0) && nf >= 0 && nf < t.length && nc >= 0 && nc < t[0].length && t[nf][nc] == \'#\') {\n    n++;\n}'
+  ],
+  solution: P(`int F = sc.nextInt();
+int C = sc.nextInt();
+int G = sc.nextInt();
+char[][] t = new char[F][C];
+for (int f = 0; f < F; f++) {
+    String linea = sc.next();
+    for (int c = 0; c < C; c++) {
+        t[f][c] = linea.charAt(c);
+    }
+}
+for (int g = 0; g < G; g++) {
+    char[][] nuevo = new char[F][C];
+    for (int f = 0; f < F; f++) {
+        for (int c = 0; c < C; c++) {
+            int v = vecinas(t, f, c);
+            if (t[f][c] == '#' && (v == 2 || v == 3)) {
+                nuevo[f][c] = '#';
+            } else if (t[f][c] == '.' && v == 3) {
+                nuevo[f][c] = '#';
+            } else {
+                nuevo[f][c] = '.';
+            }
+        }
+    }
+    t = nuevo;
+}
+int vivas = 0;
+for (int f = 0; f < F; f++) {
+    String fila = "";
+    for (int c = 0; c < C; c++) {
+        fila += t[f][c];
+        if (t[f][c] == '#') {
+            vivas++;
+        }
+    }
+    System.out.println(fila);
+}
+System.out.println("Vivas: " + vivas);`, `public static int vecinas(char[][] t, int f, int c) {
+    int n = 0;
+    for (int df = -1; df <= 1; df++) {
+        for (int dc = -1; dc <= 1; dc++) {
+            int nf = f + df;
+            int nc = c + dc;
+            if ((df != 0 || dc != 0) && nf >= 0 && nf < t.length && nc >= 0 && nc < t[0].length && t[nf][nc] == '#') {
+                n++;
+            }
+        }
+    }
+    return n;
+}`)
+},
+/* ---------- 15. Torres de Hanoi: un método que se llama a sí mismo ---------- */
+{
+  id: 'hanoi', title: 'Jefe final: Torres de Hanoi', concepts: ['recursividad', 'métodos'],
+  statement: 'Tres postes: <code>A</code>, <code>B</code> y <code>C</code>. En el A hay <code>n</code> discos apilados de mayor (abajo) a menor (arriba); el disco 1 es el más pequeño. Hay que llevarlos todos al C moviendo un disco cada vez y sin poner nunca uno grande encima de uno pequeño.<br><br>Lee <code>n</code> y muestra todos los movimientos, <code>Mueve disco D de X a Y</code>, y al final <code>Movimientos: M</code>.<br><br>Parece imposible con bucles, pero sale en cinco líneas si un método <b>se llama a sí mismo</b> (recursividad). La idea: para mover n discos de A a C…<br>1. mueve los n − 1 de arriba de A a B (¡es el mismo problema, con un disco menos!)<br>2. mueve el disco n de A a C<br>3. mueve los n − 1 de B a C<br>Y con 0 discos no hay nada que hacer: ahí se para.',
+  example: { in: '2', out: 'Mueve disco 1 de A a B\nMueve disco 2 de A a C\nMueve disco 1 de B a C\nMovimientos: 3' },
+  template: P('int n = sc.nextInt();\nint total = hanoi(n, \'A\', \'C\', \'B\');\nSystem.out.println("Movimientos: " + total);', `// Mueve n discos de 'origen' a 'destino' usando 'auxiliar' como apoyo.
+// Devuelve cuántos movimientos ha hecho.
+public static int hanoi(int n, char origen, char destino, char auxiliar) {
+    if (n == 0) {
+        return 0;
+    }
+    // 1) mueve n - 1 discos de origen a auxiliar (llamando a hanoi)
+    // 2) muestra el movimiento del disco n
+    // 3) mueve n - 1 discos de auxiliar a destino (llamando a hanoi)
+    return 0;
+}`),
+  tests: [
+    { in: '2', out: 'Mueve disco 1 de A a B\nMueve disco 2 de A a C\nMueve disco 1 de B a C\nMovimientos: 3' },
+    { in: '1', out: 'Mueve disco 1 de A a C\nMovimientos: 1' },
+    { in: '3', out: 'Mueve disco 1 de A a C\nMueve disco 2 de A a B\nMueve disco 1 de C a B\nMueve disco 3 de A a C\nMueve disco 1 de B a A\nMueve disco 2 de B a C\nMueve disco 1 de A a C\nMovimientos: 7' },
+    { in: '6', out: 'Mueve disco 1 de A a B\nMueve disco 6 de A a C\nMueve disco 1 de B a C\nMovimientos: 63' }
+  ],
+  hints: [
+    'No intentes seguir todos los movimientos de cabeza. Confía en que hanoi(n - 1, …) ya sabe mover n − 1 discos y limítate a escribir los tres pasos del enunciado. Lo único que cambia entre las dos llamadas es qué poste hace de origen, de destino y de apoyo.',
+    'hanoi(n, origen, destino, auxiliar)\n    si n == 0 → devolver 0\n    antes = hanoi(n - 1, origen, auxiliar, destino)\n    mostrar "Mueve disco n de origen a destino"\n    despues = hanoi(n - 1, auxiliar, destino, origen)\n    devolver antes + 1 + despues',
+    'int antes = hanoi(n - 1, origen, auxiliar, destino);\nSystem.out.println("Mueve disco " + n + " de " + origen + " a " + destino);\nint despues = hanoi(n - 1, auxiliar, destino, origen);\nreturn antes + 1 + despues;\n// Usa el paso a paso (👣) con n = 2 para ver cómo entra y sale de cada llamada'
+  ],
+  solution: P(`int n = sc.nextInt();
+int total = hanoi(n, 'A', 'C', 'B');
+System.out.println("Movimientos: " + total);`, `public static int hanoi(int n, char origen, char destino, char auxiliar) {
+    if (n == 0) {
+        return 0;
+    }
+    int antes = hanoi(n - 1, origen, auxiliar, destino);
+    System.out.println("Mueve disco " + n + " de " + origen + " a " + destino);
+    int despues = hanoi(n - 1, auxiliar, destino, origen);
+    return antes + 1 + despues;
+}`)
+}
+];
+
+let n = G.EXERCISES.length;
+NIVEL4.forEach(e => { e.n = ++n; e.level = 4; G.EXERCISES.push(e); });
+G.LEVELS[4] = 'Nivel 4 · Aventuras, simulaciones y métodos';
+
+// Dos fichas nuevas para la chuleta: cómo pasar arrays a un método y qué es la recursividad.
+G.CHEAT.splice(G.CHEAT.findIndex(c => c.t === 'Números aleatorios'), 0,
+  { t: 'Métodos con arrays', k: 'método array parámetro pasar matriz length devolver', d: 'Un método puede recibir un array o una matriz. Su tamaño se saca con <code>length</code>. Ojo: si el método cambia una casilla, cambia el array original.', c: 'public static int sumar(int[] v) {\n    int s = 0;\n    for (int x : v) {\n        s += x;\n    }\n    return s;\n}\n\n// matriz: t.length filas, t[0].length columnas\npublic static int contar(char[][] t) { ... }\n\n// en main:\nint total = sumar(notas);' },
+  { t: 'Recursividad', k: 'recursividad recursivo método se llama a sí mismo caso base hanoi factorial', d: 'Un método que se llama a sí mismo con un problema más pequeño. Siempre necesita un <b>caso base</b> que pare; si no, da StackOverflowError.', c: 'public static long factorial(int n) {\n    if (n <= 1) {\n        return 1;              // caso base\n    }\n    return n * factorial(n - 1);   // un problema más pequeño\n}' });
+})(typeof window !== 'undefined' ? window : globalThis);
+/* ===================== NIVEL 5 · CLASES Y OBJETOS =====================
+   Qué es: 10 ejercicios para aprender a crear clases propias: atributos, objetos con new,
+   constructores, this, métodos de objeto, private y getters, toString, arrays de objetos y static.
+   Para quién: quien ya se defiende con los métodos (nivel 4) y empieza con la programación con objetos.
+   Cómo están ordenados: en los primeros la clase viene casi hecha y solo hay que usarla o completarla;
+   después hay que escribirla entera, y el último junta todo en un pequeño banco. */
+(function (G) {
+const CAB = 'import java.util.Scanner;\n\n';
+// Monta un programa: primero las clases propias y después la clase Main con su main.
+const ind = (s, n) => s.split('\n').map(l => (l ? ' '.repeat(n) + l : l)).join('\n');
+const PROG = (clases, main) => CAB + clases + '\n\npublic class Main {\n    public static void main(String[] args) {\n        Scanner sc = new Scanner(System.in);\n' + ind(main, 8) + '\n    }\n}\n';
+const HUECO = '// Escribe aquí tu solución';
+
+/* ---------- Trozos de código que comparten plantilla y solución ---------- */
+const GATO = `// Una clase es un molde. Este molde dice que todo Gato tiene un nombre y unas vidas.
+// Con el molde se fabrican objetos: cada objeto Gato guarda sus propios datos.
+class Gato {
+    String nombre;
+    int vidas;
+}`;
+
+const ROBOT_INI = `class Robot {
+    String nombre;
+    int bateria;
+
+    // El constructor se ejecuta al hacer new Robot(...). Se llama igual que la clase
+    // y no lleva tipo de retorno. Su trabajo: dejar el objeto con sus datos puestos.
+    // this.nombre es el atributo del objeto; nombre (a secas) es el dato que llega.
+    public Robot(String nombre, int bateria) {
+        this.nombre = nombre;
+        this.bateria = bateria;
+    }
+`;
+const ROBOT_MAIN = `Robot r = new Robot(sc.next(), sc.nextInt());
+r.saludar();
+r.trabajar(sc.nextInt());
+r.saludar();`;
+
+const HUCHA_MAIN = `Hucha h = new Hucha(sc.nextInt());
+int n = sc.nextInt();
+for (int i = 0; i < n; i++) {
+    String op = sc.next();
+    int euros = sc.nextInt();
+    if (op.equals("meter")) {
+        h.meter(euros);
+    } else if (!h.sacar(euros)) {
+        System.out.println("No hay tanto dinero");
+    }
+}
+System.out.println("Saldo: " + h.getSaldo() + "€");
+if (h.faltan() == 0) {
+    System.out.println("¡Objetivo conseguido!");
+} else {
+    System.out.println("Te faltan " + h.faltan() + "€");
+}`;
+
+const CRIATURA_INI = `class Criatura {
+    private String nombre;
+    private String tipo;
+    private int nivel;
+
+    public Criatura(String nombre, String tipo, int nivel) {
+        this.nombre = nombre;
+        this.tipo = tipo;
+        this.nivel = nivel;
+    }
+`;
+const CRIATURA_MAIN = `Criatura c = new Criatura(sc.next(), sc.next(), sc.nextInt());
+int combates = sc.nextInt();
+System.out.println(c);
+c.entrenar(combates);
+System.out.println("Tras entrenar: " + c);`;
+
+const DRON_MAIN = `int n = sc.nextInt();
+for (int i = 0; i < n; i++) {
+    Dron d = new Dron(sc.next());
+    System.out.println(d);
+}
+System.out.println("Fabricados: " + Dron.total());`;
+
+const NIVEL5 = [
+/* ---------- 1. Tu primer objeto: crear objetos con new y usar sus atributos ---------- */
+{
+  id: 'gato', title: 'Tu primer objeto', concepts: ['clases', 'objetos', 'new', 'atributos'],
+  statement: 'Hasta ahora guardabas cada dato en una variable suelta. Una <b>clase</b> junta varios datos en un solo paquete. En la plantilla ya está la clase <code>Gato</code>: todo gato tiene <code>nombre</code> y <code>vidas</code>.<br><br>Lee el nombre y las vidas de dos gatos y guarda cada uno en su propio objeto. El primero ya está hecho: fíjate en cómo se crea con <code>new</code> y cómo se llega a sus datos con un punto (<code>a.nombre</code>).<br><br>Muestra:<br>• una línea por gato: <code>Michi tiene 7 vidas</code><br>• quién tiene más: <code>Garfield es más duro de pelar</code> (si tienen las mismas, <code>Empate gatuno</code>)<br>• el primer gato se cae del balcón y pierde una vida: <code>Michi se cae del balcón: le quedan 6 vidas</code>',
+  example: { in: 'Michi 7\nGarfield 9', out: 'Michi tiene 7 vidas\nGarfield tiene 9 vidas\nGarfield es más duro de pelar\nMichi se cae del balcón: le quedan 6 vidas' },
+  template: PROG(GATO, `// new Gato() fabrica un gato nuevo, de momento sin datos
+Gato a = new Gato();
+a.nombre = sc.next();
+a.vidas = sc.nextInt();
+
+// Ahora crea tú el segundo gato (llámalo b) y sigue con el enunciado
+` + HUECO),
+  tests: [
+    { in: 'Michi 7\nGarfield 9', out: 'Michi tiene 7 vidas\nGarfield tiene 9 vidas\nGarfield es más duro de pelar\nMichi se cae del balcón: le quedan 6 vidas' },
+    { in: 'Tom 5\nLuna 5', out: 'Tom tiene 5 vidas\nLuna tiene 5 vidas\nEmpate gatuno\nTom se cae del balcón: le quedan 4 vidas' },
+    { in: 'Salem 9\nPelusa 3', out: 'Salem tiene 9 vidas\nPelusa tiene 3 vidas\nSalem es más duro de pelar\nSalem se cae del balcón: le quedan 8 vidas' }
+  ],
+  hints: [
+    'Un objeto se usa como una variable que dentro tiene más variables. a.vidas es un int normal y corriente: puedes imprimirlo, compararlo o restarle 1 (a.vidas--). El segundo gato se crea igual que el primero, con otro nombre de variable.',
+    'crear el gato b con new Gato() y leer su nombre y sus vidas\nmostrar la línea de a y la línea de b\nsi a.vidas > b.vidas → a es más duro de pelar\nsi b.vidas > a.vidas → b es más duro de pelar\nsi no → Empate gatuno\nrestar 1 a a.vidas y mostrar la última línea',
+    'Gato b = new Gato();\nb.nombre = sc.next();\nb.vidas = sc.nextInt();\n\nSystem.out.println(a.nombre + " tiene " + a.vidas + " vidas");\n\na.vidas--;'
+  ],
+  solution: PROG(GATO, `Gato a = new Gato();
+a.nombre = sc.next();
+a.vidas = sc.nextInt();
+Gato b = new Gato();
+b.nombre = sc.next();
+b.vidas = sc.nextInt();
+System.out.println(a.nombre + " tiene " + a.vidas + " vidas");
+System.out.println(b.nombre + " tiene " + b.vidas + " vidas");
+if (a.vidas > b.vidas) {
+    System.out.println(a.nombre + " es más duro de pelar");
+} else if (b.vidas > a.vidas) {
+    System.out.println(b.nombre + " es más duro de pelar");
+} else {
+    System.out.println("Empate gatuno");
+}
+a.vidas--;
+System.out.println(a.nombre + " se cae del balcón: le quedan " + a.vidas + " vidas");`)
+},
+/* ---------- 2. Fábrica de robots: métodos que trabajan con los atributos del objeto ---------- */
+{
+  id: 'robot', title: 'Fábrica de robots', concepts: ['constructor', 'this', 'métodos de objeto'],
+  statement: 'Una clase, además de datos, puede tener <b>métodos</b>: cosas que sus objetos saben hacer. Estos métodos <b>no llevan static</b> y pueden usar los atributos del objeto directamente.<br><br>La clase <code>Robot</code> ya trae su <b>constructor</b> (lee los comentarios de la plantilla) y el <code>main</code> está hecho. Te toca rellenar dos métodos:<br><br>• <code>saludar()</code>: muestra <code>Soy Bender y tengo la batería al 80%</code>. Si la batería está a 0, muestra <code>Soy Bender y necesito un enchufe</code><br>• <code>trabajar(int horas)</code>: cada hora gasta 15 de batería. La batería nunca baja de 0.<br><br>Entrada: nombre, batería y horas de trabajo.',
+  example: { in: 'Bender 80 3', out: 'Soy Bender y tengo la batería al 80%\nSoy Bender y tengo la batería al 35%' },
+  template: PROG(ROBOT_INI + `
+    public void saludar() {
+        // Aquí dentro puedes usar nombre y bateria: son los de ESTE robot
+    }
+
+    public void trabajar(int horas) {
+
+    }
+}`, ROBOT_MAIN),
+  tests: [
+    { in: 'Bender 80 3', out: 'Soy Bender y tengo la batería al 80%\nSoy Bender y tengo la batería al 35%' },
+    { in: 'Wall-E 40 5', out: 'Soy Wall-E y tengo la batería al 40%\nSoy Wall-E y necesito un enchufe' },
+    { in: 'R2 100 0', out: 'Soy R2 y tengo la batería al 100%\nSoy R2 y tengo la batería al 100%' },
+    { in: 'Chispas 45 3', out: 'Soy Chispas y tengo la batería al 45%\nSoy Chispas y necesito un enchufe' }
+  ],
+  hints: [
+    'Mira el main: r.saludar() significa «robot r, saluda». Dentro de saludar(), la palabra nombre es el nombre de ese robot r. No hay que pasarle nada entre paréntesis porque el robot ya lleva sus datos encima.',
+    'saludar()\n    si bateria == 0 → mostrar "Soy " + nombre + " y necesito un enchufe"\n    si no → mostrar "Soy " + nombre + " y tengo la batería al " + bateria + "%"\n\ntrabajar(horas)\n    restar horas * 15 a bateria\n    si bateria queda por debajo de 0 → ponerla a 0',
+    'public void trabajar(int horas) {\n    bateria = bateria - horas * 15;\n    if (bateria < 0) {\n        bateria = 0;\n    }\n}'
+  ],
+  solution: PROG(ROBOT_INI + `
+    public void saludar() {
+        if (bateria == 0) {
+            System.out.println("Soy " + nombre + " y necesito un enchufe");
+        } else {
+            System.out.println("Soy " + nombre + " y tengo la batería al " + bateria + "%");
+        }
+    }
+
+    public void trabajar(int horas) {
+        bateria = bateria - horas * 15;
+        if (bateria < 0) {
+            bateria = 0;
+        }
+    }
+}`, ROBOT_MAIN)
+},
+/* ---------- 3. La hucha: atributos private y métodos que los protegen ---------- */
+{
+  id: 'hucha', title: 'La hucha', concepts: ['private', 'getter', 'return', 'encapsulación'],
+  statement: 'Si un atributo es <code>private</code>, nadie de fuera de la clase puede tocarlo: solo los métodos de la propia clase. Así el objeto se protege de que le pongan valores absurdos (como un saldo negativo).<br><br>Completa la clase <code>Hucha</code> (el <code>main</code> ya está hecho y no puede tocar <code>saldo</code> directamente):<br><br>• el constructor recibe el <b>objetivo</b> de ahorro y lo guarda<br>• <code>meter(int euros)</code>: suma al saldo<br>• <code>sacar(int euros)</code>: si hay bastante, lo resta y devuelve <code>true</code>; si no, no toca nada y devuelve <code>false</code><br>• <code>getSaldo()</code>: devuelve el saldo (a esto se le llama <i>getter</i>)<br>• <code>faltan()</code>: devuelve cuánto falta para el objetivo, o <code>0</code> si ya se ha llegado<br><br>Entrada: el objetivo, cuántas operaciones hay, y cada operación (<code>meter 20</code> o <code>sacar 5</code>).',
+  example: { in: '100\n4\nmeter 50\nsacar 80\nmeter 60\nsacar 10', out: 'No hay tanto dinero\nSaldo: 100€\n¡Objetivo conseguido!' },
+  template: PROG(`class Hucha {
+    private int saldo;
+    private int objetivo;
+
+    public Hucha(int objetivo) {
+        // Guarda el objetivo en el atributo (acuérdate de this)
+    }
+
+    public void meter(int euros) {
+
+    }
+
+    public boolean sacar(int euros) {
+        return false; // cambia esto
+    }
+
+    public int getSaldo() {
+        return 0; // cambia esto
+    }
+
+    public int faltan() {
+        return 0; // cambia esto
+    }
+}`, HUCHA_MAIN),
+  tests: [
+    { in: '100\n4\nmeter 50\nsacar 80\nmeter 60\nsacar 10', out: 'No hay tanto dinero\nSaldo: 100€\n¡Objetivo conseguido!' },
+    { in: '50\n2\nmeter 20\nmeter 5', out: 'Saldo: 25€\nTe faltan 25€' },
+    { in: '10\n3\nsacar 1\nmeter 30\nsacar 30', out: 'No hay tanto dinero\nSaldo: 0€\nTe faltan 10€' },
+    { in: '30\n3\nmeter 40\nsacar 40\nmeter 31', out: 'Saldo: 31€\n¡Objetivo conseguido!' }
+  ],
+  hints: [
+    'Prueba una cosa antes de empezar: escribe h.saldo = 1000; en el main y mira el error. Eso es private haciendo su trabajo. Dentro de la clase, en cambio, saldo se usa con normalidad. En el constructor el parámetro se llama igual que el atributo, así que el atributo es this.objetivo.',
+    'constructor: this.objetivo = objetivo\nmeter: saldo += euros\nsacar: si euros > saldo → devolver false\n       si no → restar y devolver true\ngetSaldo: devolver saldo\nfaltan: si saldo >= objetivo → devolver 0\n        si no → devolver objetivo - saldo',
+    'public boolean sacar(int euros) {\n    if (euros > saldo) {\n        return false;\n    }\n    saldo -= euros;\n    return true;\n}'
+  ],
+  solution: PROG(`class Hucha {
+    private int saldo;
+    private int objetivo;
+
+    public Hucha(int objetivo) {
+        this.objetivo = objetivo;
+    }
+
+    public void meter(int euros) {
+        saldo += euros;
+    }
+
+    public boolean sacar(int euros) {
+        if (euros > saldo) {
+            return false;
+        }
+        saldo -= euros;
+        return true;
+    }
+
+    public int getSaldo() {
+        return saldo;
+    }
+
+    public int faltan() {
+        if (saldo >= objetivo) {
+            return 0;
+        }
+        return objetivo - saldo;
+    }
+}`, HUCHA_MAIN)
+},
+/* ---------- 4. Marcador de baloncesto: escribir el constructor y usar dos objetos ---------- */
+{
+  id: 'marcador', title: 'Marcador de baloncesto', concepts: ['constructor', 'dos objetos', 'métodos de objeto'],
+  statement: 'Ahora la clase la escribes tú entera. Crea la clase <code>Equipo</code> con su nombre, sus puntos y cuántos triples lleva. Necesita:<br><br>• un <b>constructor</b> que reciba el nombre (los puntos y los triples empiezan en 0)<br>• un método <code>anotar(int valor)</code> que sume los puntos y, si la canasta vale 3, cuente un triple<br><br>Entrada: el nombre del equipo local, el del visitante, cuántas canastas hay y, por cada una, quién anota (<code>L</code> local, <code>V</code> visitante) y cuánto vale (1, 2 o 3).<br><br>Muestra el marcador, quién gana (<code>Gana Leones</code> o <code>Empate</code>) y los triples de cada uno.',
+  example: { in: 'Leones Tigres\n5\nL 2\nV 3\nL 3\nL 2\nV 2', out: 'Leones 7 - 5 Tigres\nGana Leones\nTriples: Leones 1, Tigres 1' },
+  template: PROG(`class Equipo {
+    // 1) Atributos: nombre, puntos y triples
+
+    // 2) Constructor: public Equipo(String nombre) { ... }
+
+    // 3) Método anotar
+
+}`, `// Crea los dos equipos con new Equipo(...) y ve leyendo las canastas
+` + HUECO),
+  tests: [
+    { in: 'Leones Tigres\n5\nL 2\nV 3\nL 3\nL 2\nV 2', out: 'Leones 7 - 5 Tigres\nGana Leones\nTriples: Leones 1, Tigres 1' },
+    { in: 'Rojos Azules\n4\nL 2\nV 2\nL 1\nV 1', out: 'Rojos 3 - 3 Azules\nEmpate\nTriples: Rojos 0, Azules 0' },
+    { in: 'Osos Lobos\n3\nV 3\nV 3\nL 2', out: 'Osos 2 - 6 Lobos\nGana Lobos\nTriples: Osos 0, Lobos 2' },
+    { in: 'Uno Dos\n0', out: 'Uno 0 - 0 Dos\nEmpate\nTriples: Uno 0, Dos 0' }
+  ],
+  hints: [
+    'Los dos equipos salen del mismo molde, pero cada objeto lleva su propia cuenta: local.anotar(3) no cambia nada del visitante. Un atributo int que no tocas en el constructor empieza valiendo 0 él solo.',
+    'clase Equipo: nombre, puntos, triples\n    constructor(nombre): guardar el nombre\n    anotar(valor): puntos += valor; si valor == 3 → triples++\n\nmain:\n    local = new Equipo(leer nombre); visitante = new Equipo(leer nombre)\n    repetir n veces: leer quién y valor\n        si quién es "L" → local.anotar(valor); si no → visitante.anotar(valor)\n    mostrar marcador, ganador y triples',
+    'class Equipo {\n    String nombre;\n    int puntos;\n    int triples;\n\n    public Equipo(String nombre) {\n        this.nombre = nombre;\n    }\n    ...\n}\n\n// en main:\nEquipo local = new Equipo(sc.next());'
+  ],
+  solution: PROG(`class Equipo {
+    String nombre;
+    int puntos;
+    int triples;
+
+    public Equipo(String nombre) {
+        this.nombre = nombre;
+    }
+
+    public void anotar(int valor) {
+        puntos += valor;
+        if (valor == 3) {
+            triples++;
+        }
+    }
+}`, `Equipo local = new Equipo(sc.next());
+Equipo visitante = new Equipo(sc.next());
+int n = sc.nextInt();
+for (int i = 0; i < n; i++) {
+    String quien = sc.next();
+    int valor = sc.nextInt();
+    if (quien.equals("L")) {
+        local.anotar(valor);
+    } else {
+        visitante.anotar(valor);
+    }
+}
+System.out.println(local.nombre + " " + local.puntos + " - " + visitante.puntos + " " + visitante.nombre);
+if (local.puntos > visitante.puntos) {
+    System.out.println("Gana " + local.nombre);
+} else if (visitante.puntos > local.puntos) {
+    System.out.println("Gana " + visitante.nombre);
+} else {
+    System.out.println("Empate");
+}
+System.out.println("Triples: " + local.nombre + " " + local.triples + ", " + visitante.nombre + " " + visitante.triples);`)
+},
+/* ---------- 5. Parcelas en Marte: métodos que calculan y un objeto como parámetro ---------- */
+{
+  id: 'parcelas', title: 'Parcelas en Marte', concepts: ['métodos con return', 'objeto como parámetro', 'boolean'],
+  statement: 'Vendes terrenos en Marte. Crea la clase <code>Parcela</code> con <code>ancho</code> y <code>largo</code> (enteros, en metros), su constructor y estos métodos:<br><br>• <code>area()</code>: devuelve ancho × largo<br>• <code>perimetro()</code>: devuelve los metros de valla que hacen falta<br>• <code>esCuadrada()</code>: devuelve <code>true</code> si ancho y largo son iguales<br>• <code>masGrandeQue(Parcela otra)</code>: devuelve <code>true</code> si su área es mayor que la de la otra. Sí: un método puede recibir <b>otro objeto</b> de su misma clase.<br><br>Entrada: ancho y largo de la parcela 1 y de la parcela 2.<br><br>Muestra una línea por parcela (añade <code>(cuadrada)</code> al final si lo es) y cuál es más grande: <code>La parcela 2 es más grande</code> o <code>Son igual de grandes</code>.',
+  example: { in: '3 4\n4 4', out: 'Parcela 1: 12 m2, valla de 14 m\nParcela 2: 16 m2, valla de 16 m (cuadrada)\nLa parcela 2 es más grande' },
+  template: PROG(`class Parcela {
+    // Atributos, constructor y los cuatro métodos
+
+}`, HUECO),
+  tests: [
+    { in: '3 4\n4 4', out: 'Parcela 1: 12 m2, valla de 14 m\nParcela 2: 16 m2, valla de 16 m (cuadrada)\nLa parcela 2 es más grande' },
+    { in: '5 5\n2 10', out: 'Parcela 1: 25 m2, valla de 20 m (cuadrada)\nParcela 2: 20 m2, valla de 24 m\nLa parcela 1 es más grande' },
+    { in: '2 6\n3 4', out: 'Parcela 1: 12 m2, valla de 16 m\nParcela 2: 12 m2, valla de 14 m\nSon igual de grandes' },
+    { in: '1 1\n1 1', out: 'Parcela 1: 1 m2, valla de 4 m (cuadrada)\nParcela 2: 1 m2, valla de 4 m (cuadrada)\nSon igual de grandes' }
+  ],
+  hints: [
+    'Un método de objeto puede llamar a otros métodos del mismo objeto: dentro de masGrandeQue, area() es «mi área» y otra.area() es «el área de la otra». Como las dos líneas de parcela se parecen mucho, intenta no repetir código: guarda en un String el final "(cuadrada)" o nada.',
+    'clase Parcela: ancho, largo\n    area() → devolver ancho * largo\n    perimetro() → devolver 2 * (ancho + largo)\n    esCuadrada() → devolver ancho == largo\n    masGrandeQue(otra) → devolver area() > otra.area()\n\nmain: crear p1 y p2, mostrar sus líneas\n    si p1.masGrandeQue(p2) → gana la 1\n    si p2.masGrandeQue(p1) → gana la 2\n    si no → son igual de grandes',
+    'public boolean masGrandeQue(Parcela otra) {\n    return area() > otra.area();\n}\n\n// en main:\nString linea = "Parcela 1: " + p1.area() + " m2, valla de " + p1.perimetro() + " m";\nif (p1.esCuadrada()) {\n    linea += " (cuadrada)";\n}'
+  ],
+  solution: PROG(`class Parcela {
+    int ancho;
+    int largo;
+
+    public Parcela(int ancho, int largo) {
+        this.ancho = ancho;
+        this.largo = largo;
+    }
+
+    public int area() {
+        return ancho * largo;
+    }
+
+    public int perimetro() {
+        return 2 * (ancho + largo);
+    }
+
+    public boolean esCuadrada() {
+        return ancho == largo;
+    }
+
+    public boolean masGrandeQue(Parcela otra) {
+        return area() > otra.area();
+    }
+}`, `Parcela p1 = new Parcela(sc.nextInt(), sc.nextInt());
+Parcela p2 = new Parcela(sc.nextInt(), sc.nextInt());
+String linea1 = "Parcela 1: " + p1.area() + " m2, valla de " + p1.perimetro() + " m";
+if (p1.esCuadrada()) {
+    linea1 += " (cuadrada)";
+}
+System.out.println(linea1);
+String linea2 = "Parcela 2: " + p2.area() + " m2, valla de " + p2.perimetro() + " m";
+if (p2.esCuadrada()) {
+    linea2 += " (cuadrada)";
+}
+System.out.println(linea2);
+if (p1.masGrandeQue(p2)) {
+    System.out.println("La parcela 1 es más grande");
+} else if (p2.masGrandeQue(p1)) {
+    System.out.println("La parcela 2 es más grande");
+} else {
+    System.out.println("Son igual de grandes");
+}`)
+},
+/* ---------- 6. Ficha de criatura: toString ---------- */
+{
+  id: 'criatura', title: 'Ficha de criatura', concepts: ['toString', 'private', 'estado'],
+  statement: 'Ejecuta la plantilla con ▶ tal cual (escribe <code>Chispa fuego 7 4</code>). Verás algo como <code>Criatura@1b6dd3bd</code>: es lo que escribe Java cuando le pides imprimir un objeto y no sabe cómo.<br><br>Se arregla con un método especial, <code>toString()</code>, que devuelve el texto que representa al objeto. Java lo llama solo cada vez que imprimes el objeto o lo unes a un texto con <code>+</code>. Hay que declararlo exactamente así: <code>public String toString()</code>.<br><br>Completa la clase <code>Criatura</code>:<br>• <code>toString()</code> devuelve <code>Chispa [fuego] nv. 7</code><br>• <code>entrenar(int combates)</code>: sube un nivel por combate. Si al terminar tiene nivel 10 o más, evoluciona: a su nombre se le pone <code>Mega</code> delante.<br><br>Entrada: nombre, tipo, nivel (menor que 10) y combates.',
+  example: { in: 'Chispa fuego 7 4', out: 'Chispa [fuego] nv. 7\nTras entrenar: MegaChispa [fuego] nv. 11' },
+  template: PROG(CRIATURA_INI + `
+    public void entrenar(int combates) {
+
+    }
+
+    // Falta toString()
+
+}`, CRIATURA_MAIN),
+  tests: [
+    { in: 'Chispa fuego 7 4', out: 'Chispa [fuego] nv. 7\nTras entrenar: MegaChispa [fuego] nv. 11' },
+    { in: 'Gota agua 2 3', out: 'Gota [agua] nv. 2\nTras entrenar: Gota [agua] nv. 5' },
+    { in: 'Roca tierra 9 1', out: 'Roca [tierra] nv. 9\nTras entrenar: MegaRoca [tierra] nv. 10' },
+    { in: 'Brote planta 1 0', out: 'Brote [planta] nv. 1\nTras entrenar: Brote [planta] nv. 1' }
+  ],
+  hints: [
+    'toString no imprime nada: construye un String y lo devuelve con return. Quien imprime es el println del main. Fíjate en que el main hace println(c) con el objeto entero, sin llamar a ningún método: Java llama a toString por ti.',
+    'entrenar(combates)\n    nivel += combates\n    si nivel >= 10 → nombre = "Mega" + nombre\n\ntoString()\n    devolver nombre + " [" + tipo + "] nv. " + nivel',
+    'public String toString() {\n    return nombre + " [" + tipo + "] nv. " + nivel;\n}'
+  ],
+  solution: PROG(CRIATURA_INI + `
+    public void entrenar(int combates) {
+        nivel += combates;
+        if (nivel >= 10) {
+            nombre = "Mega" + nombre;
+        }
+    }
+
+    public String toString() {
+        return nombre + " [" + tipo + "] nv. " + nivel;
+    }
+}`, CRIATURA_MAIN)
+},
+/* ---------- 7. Playlist: un array de objetos ---------- */
+{
+  id: 'playlist', title: 'Playlist', concepts: ['array de objetos', 'for', 'máximo'],
+  statement: 'Un array puede guardar objetos igual que guarda números. Ojo: <code>new Cancion[n]</code> crea las casillas <b>vacías</b> (valen <code>null</code>); cada canción hay que crearla con su <code>new Cancion(...)</code> y guardarla en su casilla.<br><br>Crea la clase <code>Cancion</code> con <code>titulo</code> y <code>segundos</code>, su constructor y un método <code>duracion()</code> que devuelva el tiempo como texto <code>minutos:segundos</code>, con los segundos siempre con dos cifras (<code>3:05</code>).<br><br>Entrada: cuántas canciones hay y, por cada una, su título (una palabra) y sus segundos.<br><br>Muestra la lista numerada, la duración total y el título de la más larga (si hay empate, la primera).',
+  example: { in: '3\nVerano 229\nLluvia 183\nAutopista 354', out: '1. Verano (3:49)\n2. Lluvia (3:03)\n3. Autopista (5:54)\nTotal: 12:46\nLa más larga: Autopista' },
+  template: PROG(`class Cancion {
+    // Atributos, constructor y el método duracion()
+
+}`, `int n = sc.nextInt();
+Cancion[] lista = new Cancion[n];
+` + HUECO),
+  tests: [
+    { in: '3\nVerano 229\nLluvia 183\nAutopista 354', out: '1. Verano (3:49)\n2. Lluvia (3:03)\n3. Autopista (5:54)\nTotal: 12:46\nLa más larga: Autopista' },
+    { in: '1\nIntro 59', out: '1. Intro (0:59)\nTotal: 0:59\nLa más larga: Intro' },
+    { in: '4\nUno 60\nDos 600\nTres 600\nCuatro 5', out: '1. Uno (1:00)\n2. Dos (10:00)\n3. Tres (10:00)\n4. Cuatro (0:05)\nTotal: 21:05\nLa más larga: Dos' }
+  ],
+  hints: [
+    'Para los dos dígitos de los segundos: si el resto es menor que 10, pon un "0" delante. Truco para el total: como duracion() ya sabe pasar segundos a texto, puedes crear una canción de mentira con la suma de todas, new Cancion("Total", suma), y pedirle su duracion().',
+    'clase Cancion: titulo, segundos\n    duracion(): min = segundos / 60; seg = segundos % 60\n        si seg < 10 → devolver min + ":0" + seg\n        si no → devolver min + ":" + seg\n\nmain:\n    para i de 0 a n-1 → lista[i] = new Cancion(leer título, leer segundos)\n    recorrer: mostrar línea, sumar segundos, y guardar la más larga\n    mostrar total y la más larga',
+    'for (int i = 0; i < n; i++) {\n    lista[i] = new Cancion(sc.next(), sc.nextInt());\n}\n\nCancion larga = lista[0];\nfor (int i = 0; i < n; i++) {\n    if (lista[i].segundos > larga.segundos) {\n        larga = lista[i];   // larga apunta a la misma canción, no es una copia\n    }\n}'
+  ],
+  solution: PROG(`class Cancion {
+    String titulo;
+    int segundos;
+
+    public Cancion(String titulo, int segundos) {
+        this.titulo = titulo;
+        this.segundos = segundos;
+    }
+
+    public String duracion() {
+        int min = segundos / 60;
+        int seg = segundos % 60;
+        if (seg < 10) {
+            return min + ":0" + seg;
+        }
+        return min + ":" + seg;
+    }
+}`, `int n = sc.nextInt();
+Cancion[] lista = new Cancion[n];
+for (int i = 0; i < n; i++) {
+    lista[i] = new Cancion(sc.next(), sc.nextInt());
+}
+int suma = 0;
+Cancion larga = lista[0];
+for (int i = 0; i < n; i++) {
+    System.out.println((i + 1) + ". " + lista[i].titulo + " (" + lista[i].duracion() + ")");
+    suma += lista[i].segundos;
+    if (lista[i].segundos > larga.segundos) {
+        larga = lista[i];
+    }
+}
+Cancion total = new Cancion("Total", suma);
+System.out.println("Total: " + total.duracion());
+System.out.println("La más larga: " + larga.titulo);`)
+},
+/* ---------- 8. Fábrica de drones: atributos y métodos static ---------- */
+{
+  id: 'drones', title: 'Fábrica de drones', concepts: ['static', 'contador', 'toString'],
+  statement: 'Cada objeto tiene sus propios atributos… salvo los <code>static</code>: de esos hay <b>uno solo, compartido por toda la clase</b>. Sirven, por ejemplo, para contar cuántos objetos se han fabricado.<br><br>Completa la clase <code>Dron</code> (el <code>main</code> está hecho):<br><br>• el constructor recibe el modelo, suma 1 al contador <code>fabricados</code> y le da a ese dron su número (el primero es el 1, el segundo el 2…)<br>• <code>toString()</code> devuelve <code>Dron HAL-001</code>: las 3 primeras letras del modelo en mayúsculas, un guion y su número con tres cifras<br>• <code>total()</code> es un método <code>static</code> que devuelve cuántos drones se han fabricado. Mira cómo lo llama el main: con el nombre de la clase, <code>Dron.total()</code>, sin ningún objeto.<br><br>Entrada: cuántos drones se fabrican y el modelo de cada uno (una palabra de 3 letras o más).',
+  example: { in: '3\nhalcon colibri halcon', out: 'Dron HAL-001\nDron COL-002\nDron HAL-003\nFabricados: 3' },
+  template: PROG(`class Dron {
+    static int fabricados = 0;   // uno solo, compartido por todos los drones
+    String modelo;               // cada dron tiene el suyo
+    int numero;                  // cada dron tiene el suyo
+
+    public Dron(String modelo) {
+
+    }
+
+    public static int total() {
+        return 0; // cambia esto
+    }
+
+    // Falta toString()
+
+}`, DRON_MAIN),
+  tests: [
+    { in: '3\nhalcon colibri halcon', out: 'Dron HAL-001\nDron COL-002\nDron HAL-003\nFabricados: 3' },
+    { in: '1\nmosquito', out: 'Dron MOS-001\nFabricados: 1' },
+    { in: '11\nabeja abeja abeja abeja abeja abeja abeja abeja abeja abeja aguila', out: 'Dron ABE-001\nDron ABE-002\nDron ABE-003\nDron ABE-004\nDron ABE-005\nDron ABE-006\nDron ABE-007\nDron ABE-008\nDron ABE-009\nDron ABE-010\nDron AGU-011\nFabricados: 11' },
+    { in: '0', out: 'Fabricados: 0' }
+  ],
+  hints: [
+    'En el constructor pasan dos cosas seguidas: el contador de la clase sube 1 y el dron se queda con ese valor como su número. Para las tres cifras, String.format("%03d", numero) rellena con ceros por delante.',
+    'constructor(modelo)\n    guardar el modelo\n    fabricados++\n    numero = fabricados\n\ntotal() → devolver fabricados\n\ntoString()\n    letras = las 3 primeras del modelo, en mayúsculas\n    devolver "Dron " + letras + "-" + número con 3 cifras',
+    'public String toString() {\n    String letras = modelo.substring(0, 3).toUpperCase();\n    return "Dron " + letras + "-" + String.format("%03d", numero);\n}'
+  ],
+  solution: PROG(`class Dron {
+    static int fabricados = 0;
+    String modelo;
+    int numero;
+
+    public Dron(String modelo) {
+        this.modelo = modelo;
+        fabricados++;
+        numero = fabricados;
+    }
+
+    public static int total() {
+        return fabricados;
+    }
+
+    public String toString() {
+        String letras = modelo.substring(0, 3).toUpperCase();
+        return "Dron " + letras + "-" + String.format("%03d", numero);
+    }
+}`, DRON_MAIN)
+},
+/* ---------- 9. Duelo de magos: un objeto que actúa sobre otro ---------- */
+{
+  id: 'duelo', title: 'Duelo de magos', concepts: ['objetos que interactúan', 'while', 'estado'],
+  statement: 'Dos magos se baten en duelo. Crea la clase <code>Mago</code> con <code>nombre</code>, <code>vida</code> y <code>poder</code>, su constructor y dos métodos:<br><br>• <code>atacar(Mago rival)</code>: le quita al rival tanta vida como poder tenga el atacante (la vida nunca baja de 0), muestra la línea del ataque y, después, el atacante se viene arriba: su poder sube 2<br>• <code>estaVivo()</code>: devuelve <code>true</code> si le queda vida<br><br>Entrada: nombre, vida y poder del primer mago, y lo mismo del segundo.<br><br>Atacan por turnos, empezando por el primero, hasta que uno se queda sin vida. Cada ataque muestra <code>Merlin ataca con 8: a Morgana le quedan 17</code>. Al final: <code>Gana Merlin en 5 turnos</code> (se cuentan todos los ataques).',
+  example: { in: 'Merlin 30 8\nMorgana 25 10', out: 'Merlin ataca con 8: a Morgana le quedan 17\nMorgana ataca con 10: a Merlin le quedan 20\nMerlin ataca con 10: a Morgana le quedan 7\nMorgana ataca con 12: a Merlin le quedan 8\nMerlin ataca con 12: a Morgana le quedan 0\nGana Merlin en 5 turnos' },
+  template: PROG(`class Mago {
+    // Atributos, constructor, atacar(Mago rival) y estaVivo()
+
+}`, HUECO),
+  tests: [
+    { in: 'Merlin 30 8\nMorgana 25 10', out: 'Merlin ataca con 8: a Morgana le quedan 17\nMorgana ataca con 10: a Merlin le quedan 20\nMerlin ataca con 10: a Morgana le quedan 7\nMorgana ataca con 12: a Merlin le quedan 8\nMerlin ataca con 12: a Morgana le quedan 0\nGana Merlin en 5 turnos' },
+    { in: 'Gandul 10 50\nRayo 100 1', out: 'Gandul ataca con 50: a Rayo le quedan 50\nRayo ataca con 1: a Gandul le quedan 9\nGandul ataca con 52: a Rayo le quedan 0\nGana Gandul en 3 turnos' },
+    { in: 'Ana 5 1\nEva 3 9', out: 'Ana ataca con 1: a Eva le quedan 2\nEva ataca con 9: a Ana le quedan 0\nGana Eva en 2 turnos' },
+    { in: 'Uno 1 100\nDos 1 100', out: 'Uno ataca con 100: a Dos le quedan 0\nGana Uno en 1 turnos' }
+  ],
+  hints: [
+    'Dentro de atacar hay dos magos: «yo» (nombre, poder, a secas) y el rival (rival.nombre, rival.vida). Para alternar turnos sin repetir código, usa un contador de turnos: en los turnos impares ataca el primero y en los pares, el segundo.',
+    'atacar(rival)\n    rival.vida -= poder; si queda por debajo de 0 → 0\n    mostrar nombre + " ataca con " + poder + ": a " + rival.nombre + " le quedan " + rival.vida\n    poder += 2\n\nmain:\n    turnos = 0\n    mientras a.estaVivo() y b.estaVivo()\n        turnos++\n        si turnos es impar → a.atacar(b); si no → b.atacar(a)\n    si a.estaVivo() → gana a; si no → gana b',
+    'public void atacar(Mago rival) {\n    rival.vida -= poder;\n    if (rival.vida < 0) {\n        rival.vida = 0;\n    }\n    System.out.println(nombre + " ataca con " + poder + ": a " + rival.nombre + " le quedan " + rival.vida);\n    poder += 2;\n}'
+  ],
+  solution: PROG(`class Mago {
+    String nombre;
+    int vida;
+    int poder;
+
+    public Mago(String nombre, int vida, int poder) {
+        this.nombre = nombre;
+        this.vida = vida;
+        this.poder = poder;
+    }
+
+    public void atacar(Mago rival) {
+        rival.vida -= poder;
+        if (rival.vida < 0) {
+            rival.vida = 0;
+        }
+        System.out.println(nombre + " ataca con " + poder + ": a " + rival.nombre + " le quedan " + rival.vida);
+        poder += 2;
+    }
+
+    public boolean estaVivo() {
+        return vida > 0;
+    }
+}`, `Mago a = new Mago(sc.next(), sc.nextInt(), sc.nextInt());
+Mago b = new Mago(sc.next(), sc.nextInt(), sc.nextInt());
+int turnos = 0;
+while (a.estaVivo() && b.estaVivo()) {
+    turnos++;
+    if (turnos % 2 == 1) {
+        a.atacar(b);
+    } else {
+        b.atacar(a);
+    }
+}
+if (a.estaVivo()) {
+    System.out.println("Gana " + a.nombre + " en " + turnos + " turnos");
+} else {
+    System.out.println("Gana " + b.nombre + " en " + turnos + " turnos");
+}`)
+},
+/* ---------- 10. Jefe final: el banco de los gnomos (todo junto) ---------- */
+{
+  id: 'banco', title: 'Jefe final: El banco de los gnomos', concepts: ['private', 'array de objetos', 'métodos que se apoyan en otros', 'todo junto'],
+  statement: 'Los gnomos te han encargado el programa de su banco. Crea la clase <code>Cuenta</code> con el <code>titular</code> y el <code>saldo</code>, los dos <code>private</code>, y estos métodos:<br><br>• constructor con titular y saldo inicial<br>• <code>getTitular()</code> y <code>getSaldo()</code><br>• <code>ingresar(int cantidad)</code><br>• <code>retirar(int cantidad)</code>: devuelve <code>false</code> (sin tocar nada) si no hay saldo suficiente<br>• <code>transferir(Cuenta destino, int cantidad)</code>: saca el dinero de esta cuenta y lo ingresa en la otra; devuelve <code>false</code> si no hay saldo suficiente<br><br>Entrada: cuántas cuentas hay y, por cada una, titular y saldo. Después, cuántas operaciones hay y cada operación. Las cuentas se numeran desde 1:<br>• <code>ingresar 3 40</code> → ingresa 40 en la cuenta 3<br>• <code>retirar 2 80</code> → retira 80 de la cuenta 2<br>• <code>transferir 1 2 30</code> → pasa 30 de la cuenta 1 a la 2<br><br>Cada operación que no se pueda hacer muestra <code>Operación rechazada</code>. Al final, muestra todas las cuentas (<code>Ana: 0€</code>) y <code>El más rico: Luis</code> (si hay empate, el primero).',
+  example: { in: '3\nAna 100\nLuis 50\nMarta 0\n5\ningresar 3 40\nretirar 2 80\ntransferir 1 2 30\ntransferir 3 1 100\nretirar 1 70', out: 'Operación rechazada\nOperación rechazada\nAna: 0€\nLuis: 80€\nMarta: 40€\nEl más rico: Luis' },
+  template: PROG(`class Cuenta {
+    // titular y saldo (private), constructor, getters,
+    // ingresar, retirar y transferir
+
+}`, HUECO),
+  tests: [
+    { in: '3\nAna 100\nLuis 50\nMarta 0\n5\ningresar 3 40\nretirar 2 80\ntransferir 1 2 30\ntransferir 3 1 100\nretirar 1 70', out: 'Operación rechazada\nOperación rechazada\nAna: 0€\nLuis: 80€\nMarta: 40€\nEl más rico: Luis' },
+    { in: '1\nSolo 10\n0', out: 'Solo: 10€\nEl más rico: Solo' },
+    { in: '2\nPico 5\nPala 5\n3\ntransferir 1 2 5\ntransferir 2 1 10\nretirar 1 11', out: 'Operación rechazada\nPico: 10€\nPala: 0€\nEl más rico: Pico' },
+    { in: '2\nOro 1\nPlata 1\n2\nretirar 1 2\ningresar 2 1', out: 'Operación rechazada\nOro: 1€\nPlata: 2€\nEl más rico: Plata' }
+  ],
+  hints: [
+    'transferir no necesita repetir nada: ya tienes retirar (que además te dice si se pudo) e ingresar. La cuenta número 1 vive en la casilla 0 del array, así que réstale 1 a cada número que leas.',
+    'transferir(destino, cantidad)\n    si no consigo retirar(cantidad) → devolver false\n    destino.ingresar(cantidad)\n    devolver true\n\nmain:\n    leer n y crear el array con las n cuentas\n    leer m; repetir m veces: leer la operación\n        "ingresar" → leer cuenta y cantidad; ingresar\n        "retirar" → leer cuenta y cantidad; si retirar da false → rechazada\n        "transferir" → leer origen, destino y cantidad; si da false → rechazada\n    mostrar todas las cuentas y buscar la de más saldo',
+    'public boolean transferir(Cuenta destino, int cantidad) {\n    if (!retirar(cantidad)) {\n        return false;\n    }\n    destino.ingresar(cantidad);\n    return true;\n}\n\n// en main:\nint origen = sc.nextInt() - 1;\nint destino = sc.nextInt() - 1;\nif (!cuentas[origen].transferir(cuentas[destino], sc.nextInt())) { ... }'
+  ],
+  solution: PROG(`class Cuenta {
+    private String titular;
+    private int saldo;
+
+    public Cuenta(String titular, int saldo) {
+        this.titular = titular;
+        this.saldo = saldo;
+    }
+
+    public String getTitular() {
+        return titular;
+    }
+
+    public int getSaldo() {
+        return saldo;
+    }
+
+    public void ingresar(int cantidad) {
+        saldo += cantidad;
+    }
+
+    public boolean retirar(int cantidad) {
+        if (cantidad > saldo) {
+            return false;
+        }
+        saldo -= cantidad;
+        return true;
+    }
+
+    public boolean transferir(Cuenta destino, int cantidad) {
+        if (!retirar(cantidad)) {
+            return false;
+        }
+        destino.ingresar(cantidad);
+        return true;
+    }
+}`, `int n = sc.nextInt();
+Cuenta[] cuentas = new Cuenta[n];
+for (int i = 0; i < n; i++) {
+    cuentas[i] = new Cuenta(sc.next(), sc.nextInt());
+}
+int m = sc.nextInt();
+for (int i = 0; i < m; i++) {
+    String op = sc.next();
+    boolean hecho = true;
+    if (op.equals("ingresar")) {
+        int c = sc.nextInt() - 1;
+        cuentas[c].ingresar(sc.nextInt());
+    } else if (op.equals("retirar")) {
+        int c = sc.nextInt() - 1;
+        hecho = cuentas[c].retirar(sc.nextInt());
+    } else {
+        int origen = sc.nextInt() - 1;
+        int destino = sc.nextInt() - 1;
+        hecho = cuentas[origen].transferir(cuentas[destino], sc.nextInt());
+    }
+    if (!hecho) {
+        System.out.println("Operación rechazada");
+    }
+}
+Cuenta rico = cuentas[0];
+for (int i = 0; i < n; i++) {
+    System.out.println(cuentas[i].getTitular() + ": " + cuentas[i].getSaldo() + "€");
+    if (cuentas[i].getSaldo() > rico.getSaldo()) {
+        rico = cuentas[i];
+    }
+}
+System.out.println("El más rico: " + rico.getTitular());`)
+}
+];
+
+let n = G.EXERCISES.length;
+NIVEL5.forEach(e => { e.n = ++n; e.level = 5; G.EXERCISES.push(e); });
+G.LEVELS[5] = 'Nivel 5 · Clases y objetos';
+
+// Fichas nuevas para la chuleta: lo básico de las clases, de un vistazo.
+G.CHEAT.splice(G.CHEAT.findIndex(c => c.t === 'Números aleatorios'), 0,
+  { t: 'Clases y objetos', k: 'clase objeto new atributo molde instancia punto null', d: 'Una clase es un molde con datos (atributos). Con <code>new</code> se fabrican objetos; cada uno guarda sus propios datos y se llega a ellos con un punto. Varias clases pueden ir en el mismo archivo: solo <code>Main</code> lleva <code>public</code>.', c: 'class Gato {\n    String nombre;\n    int vidas;\n}\n\n// en main:\nGato g = new Gato();\ng.nombre = "Michi";\ng.vidas = 7;\nSystem.out.println(g.nombre);\n\nGato otro = null;   // todavía no hay objeto' },
+  { t: 'Constructor y this', k: 'constructor this new parámetros inicializar', d: 'El constructor se ejecuta al hacer <code>new</code>. Se llama igual que la clase y no lleva tipo de retorno. <code>this.x</code> es el atributo del objeto; hace falta cuando el parámetro se llama igual.', c: 'class Robot {\n    String nombre;\n    int bateria;\n\n    public Robot(String nombre, int bateria) {\n        this.nombre = nombre;\n        this.bateria = bateria;\n    }\n}\n\n// en main:\nRobot r = new Robot("Bender", 80);' },
+  { t: 'Métodos de objeto, private y getters', k: 'método objeto private public getter setter encapsular sin static', d: 'Los métodos de un objeto <b>no llevan static</b> y usan sus atributos directamente. Un atributo <code>private</code> solo se toca desde dentro de la clase; fuera se usa un getter.', c: 'class Hucha {\n    private int saldo;\n\n    public void meter(int euros) {\n        saldo += euros;\n    }\n\n    public int getSaldo() {\n        return saldo;\n    }\n}\n\n// en main:\nh.meter(20);\nint s = h.getSaldo();   // h.saldo daría error' },
+  { t: 'toString', k: 'tostring imprimir objeto println texto arroba @', d: 'Si imprimes un objeto sale algo como <code>Gato@1b6d</code>. Con <code>toString()</code> decides tú el texto. Java lo llama solo al imprimir o al unir con <code>+</code>.', c: 'public String toString() {\n    return nombre + " (" + vidas + " vidas)";\n}\n\n// en main:\nSystem.out.println(g);          // Michi (7 vidas)\nString s = "Gato: " + g;' },
+  { t: 'Arrays de objetos', k: 'array objetos new null casilla recorrer lista', d: '<code>new Gato[3]</code> crea 3 casillas <b>vacías</b> (<code>null</code>). Cada objeto se crea con su propio <code>new</code>.', c: 'Gato[] gatos = new Gato[3];\nfor (int i = 0; i < gatos.length; i++) {\n    gatos[i] = new Gato();\n}\n\nfor (Gato g : gatos) {\n    System.out.println(g.nombre);\n}' },
+  { t: 'static en una clase', k: 'static compartido contador clase método estático', d: 'Un atributo <code>static</code> es uno solo para toda la clase (no uno por objeto). Un método <code>static</code> se llama con el nombre de la clase y no puede usar <code>this</code>.', c: 'class Dron {\n    static int fabricados = 0;\n    int numero;\n\n    public Dron() {\n        fabricados++;\n        numero = fabricados;\n    }\n\n    public static int total() {\n        return fabricados;\n    }\n}\n\n// en main:\nint t = Dron.total();' });
+})(typeof window !== 'undefined' ? window : globalThis);
 </script>
 <script>(function () {
 'use strict';
@@ -2717,7 +4496,7 @@ function renderHome() {
   ${reviews.length ? '<div class="sec-t">Repasos pendientes</div><div class="list">' + reviews.map(item).join('') + '</div>' : ''}
   <div class="sec-t">Progreso por concepto</div>
   <div class="conc">${top.map(([c, [a, b]]) => `<div>${esc(c)} <span style="color:var(--mute)">${a}/${b}</span><div class="bar"><i style="width:${Math.round(a / b * 100)}%"></i></div></div>`).join('')}</div>
-  ${[1, 2, 3].map(lv => { const xs = EXERCISES.filter(x => (x.level || 1) === lv); const ok = xs.filter(x => S.ex[x.id] && S.ex[x.id].solved).length; return `<div class="sec-t">${esc((window.LEVELS || {})[lv] || 'Nivel ' + lv)} <span style="float:right">${ok}/${xs.length}</span></div><div class="list">${xs.map(item).join('')}</div>`; }).join('')}
+  ${[1, 2, 3, 4, 5].map(lv => { const xs = EXERCISES.filter(x => (x.level || 1) === lv); const ok = xs.filter(x => S.ex[x.id] && S.ex[x.id].solved).length; return `<div class="sec-t">${esc((window.LEVELS || {})[lv] || 'Nivel ' + lv)} <span style="float:right">${ok}/${xs.length}</span></div><div class="list">${xs.map(item).join('')}</div>`; }).join('')}
   <div class="sec-t">Más</div>
   <div class="list">
     <button class="item" data-open="free"><div class="num">✎</div><div class="t"><b>Zona libre</b><div class="chips"><span class="chip">programa lo que quieras</span></div></div><span class="st">›</span></button>
@@ -2746,7 +4525,7 @@ function openSettings() {
     <div class="setrow"><span>Copia de seguridad<br><small style="color:var(--mute)">Guarda tu progreso fuera del navegador</small></span><div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end"><button class="btn small" id="bkExp">Exportar</button><button class="btn small sec" id="bkImp">Importar</button></div></div>
     <div id="bkBox"></div>
     <div class="setrow"><span>Borrar todo el progreso</span><button class="btn small sec" id="rst">Borrar</button></div>
-    <p class="note">Teclado <b>Java</b>: teclado propio con símbolos y atajos de código. <b>Sistema</b>: el teclado del móvil, con una barra de símbolos encima.</p><button class="btn" style="width:100%" id="setOk">Listo</button><p style="text-align:center;color:var(--mute);font-size:12px;margin:12px 0 0">JavaPad · versión 1.3</p>`, el => {
+    <p class="note">Teclado <b>Java</b>: teclado propio con símbolos y atajos de código. <b>Sistema</b>: el teclado del móvil, con una barra de símbolos encima.</p><button class="btn" style="width:100%" id="setOk">Listo</button><p style="text-align:center;color:var(--mute);font-size:12px;margin:12px 0 0">JavaPad · versión 1.5</p>`, el => {
     $('#setOk', el).onclick = closeSheet;
     el.addEventListener('click', ev => {
       const f = ev.target.closest('[data-fs]');
